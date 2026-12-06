@@ -1,0 +1,34 @@
+[package]
+name = "ferroplan-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+ferroplan = { path = "../crates/ferroplan" }
+ferroplan-hddl = { path = "../crates/ferroplan-hddl" }
+
+# Standalone workspace: keeps the fuzz crate out of `cargo test --all`.
+[workspace]
+
+[[bin]]
+name = "parse_pddl"
+path = "fuzz_targets/parse_pddl.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "parse_ppddl"
+path = "fuzz_targets/parse_ppddl.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "parse_hddl"
+path = "fuzz_targets/parse_hddl.rs"
+test = false
+doc = false

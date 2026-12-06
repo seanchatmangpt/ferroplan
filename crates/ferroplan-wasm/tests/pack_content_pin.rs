@@ -54,8 +54,7 @@ fn pack_content_hash(dir: &Path) -> Result<String, String> {
 }
 
 fn collect_rel_files(root: &Path, dir: &Path, out: &mut Vec<String>) -> Result<(), String> {
-    let entries =
-        std::fs::read_dir(dir).map_err(|e| format!("read_dir {}: {e}", dir.display()))?;
+    let entries = std::fs::read_dir(dir).map_err(|e| format!("read_dir {}: {e}", dir.display()))?;
     for entry in entries {
         let entry = entry.map_err(|e| format!("entry {}: {e}", dir.display()))?;
         let p = entry.path();
@@ -105,7 +104,9 @@ fn parse_ontology_pin(text: &str) -> Result<String, String> {
 fn check(ontology: &str, pack_hash: &str) -> Result<(), String> {
     let pin = parse_ontology_pin(ontology)?;
     if pin != pack_hash {
-        return Err(format!("ontology pin {pin} != recomputed pack hash {pack_hash}"));
+        return Err(format!(
+            "ontology pin {pin} != recomputed pack hash {pack_hash}"
+        ));
     }
     Ok(())
 }
@@ -115,14 +116,16 @@ fn check(ontology: &str, pack_hash: &str) -> Result<(), String> {
 /// is absent.
 #[test]
 fn marketplace_pack_hash_matches_ontology_pin() {
-    let ont =
-        std::fs::read_to_string(crate_path("../../ontology/ferroplan-wasm.ttl"))
-            .expect("read ontology/ferroplan-wasm.ttl");
+    let ont = std::fs::read_to_string(crate_path("../../ontology/ferroplan-wasm.ttl"))
+        .expect("read ontology/ferroplan-wasm.ttl");
     parse_ontology_pin(&ont).expect("ontology must carry a well-formed pack pin");
 
     let pack_dir = crate_path(PACK_REL);
     if !pack_dir.is_dir() {
-        eprintln!("BLOCKED:marketplace-absent: {} not found", pack_dir.display());
+        eprintln!(
+            "BLOCKED:marketplace-absent: {} not found",
+            pack_dir.display()
+        );
         return;
     }
     let hash = pack_content_hash(&pack_dir).expect("hash pack directory");
@@ -133,9 +136,8 @@ fn marketplace_pack_hash_matches_ontology_pin() {
 /// self-describing (a hash without its subject is archaeology).
 #[test]
 fn ontology_pin_names_pack_dir() {
-    let ont =
-        std::fs::read_to_string(crate_path("../../ontology/ferroplan-wasm.ttl"))
-            .expect("read ontology/ferroplan-wasm.ttl");
+    let ont = std::fs::read_to_string(crate_path("../../ontology/ferroplan-wasm.ttl"))
+        .expect("read ontology/ferroplan-wasm.ttl");
     assert!(
         ont.contains("wja:packDir \"../ggen-marketplace/packs/rust-wasi-wasmex-pack\""),
         "ontology must pin the consumed pack directory path"
@@ -193,10 +195,7 @@ fn mutation_pack_byte_flip_changes_hash() {
     }
     let real = pack_content_hash(&pack_dir).unwrap();
     // Copy one pack file into a temp dir shaped like a pack, flip a byte.
-    let tmp = std::env::temp_dir().join(format!(
-        "fp-pack-pin-sabotage-{}",
-        std::process::id()
-    ));
+    let tmp = std::env::temp_dir().join(format!("fp-pack-pin-sabotage-{}", std::process::id()));
     std::fs::create_dir_all(&tmp).unwrap();
     let mut probe: Option<(String, Vec<u8>)> = None;
     for rel in ["pack.toml", "ontology.ttl", "README.md"] {

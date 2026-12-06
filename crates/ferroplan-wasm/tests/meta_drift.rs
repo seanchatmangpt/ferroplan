@@ -35,14 +35,15 @@ fn justfile_style_sha(text: &str) -> Option<String> {
     let mut rest = text;
     while let Some(i) = rest.find("wja:wasmSha256 \"") {
         let after = &rest[i + "wja:wasmSha256 \"".len()..];
-        let hex: String = after.chars().take_while(|c| c.is_ascii_hexdigit()).collect();
+        let hex: String = after
+            .chars()
+            .take_while(|c| c.is_ascii_hexdigit())
+            .collect();
         // The grep pattern only matches chars inside the quotes up to the next
         // quote; the matched run must be [0-9a-f] only and quote-terminated to
         // equal the full grep match semantics.
         let closes = after[hex.len()..].starts_with('"');
-        if closes
-            && !hex.is_empty()
-            && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        if closes && !hex.is_empty() && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
         {
             return Some(hex);
         }
@@ -189,7 +190,12 @@ fn test_dir_inventory_matches_pinned_court_list() {
     let dir = repo_path("crates/ferroplan-wasm/tests");
     let mut actual: Vec<String> = std::fs::read_dir(&dir)
         .expect("read tests dir")
-        .map(|e| e.expect("dir entry").file_name().to_string_lossy().into_owned())
+        .map(|e| {
+            e.expect("dir entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
         .filter(|n| n.ends_with(".rs"))
         .collect();
     check_inventory(&mut actual).unwrap_or_else(|e| panic!("{e}"));

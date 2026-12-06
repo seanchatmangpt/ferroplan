@@ -33,11 +33,7 @@ impl BackwardSafeSet {
     /// Compile from a successor-list transition relation. `successors[s]`
     /// lists the states one step from `s`; `prohibited` lists prohibited
     /// state ids (each compiled at depth 0). `max_depth` bounds the BFS.
-    pub fn from_successors(
-        successors: &[Vec<u32>],
-        prohibited: &[u32],
-        max_depth: u32,
-    ) -> Self {
+    pub fn from_successors(successors: &[Vec<u32>], prohibited: &[u32], max_depth: u32) -> Self {
         let n_states = successors.len();
         let mut preds: Vec<Vec<u32>> = vec![Vec::new(); n_states];
         for (s, succs) in successors.iter().enumerate() {
@@ -85,7 +81,7 @@ impl BackwardSafeSet {
                     if (q as usize) < n_states && !test(&words, q as usize) {
                         set(&mut words, q as usize);
                         next.push_back(q);
-                }
+                    }
                 }
             }
             if next.is_empty() {
@@ -111,7 +107,8 @@ impl BackwardSafeSet {
     /// An out-of-range id is safe (not in the compiled universe).
     #[inline]
     pub fn is_safe(&self, state: u32) -> bool {
-        (state as usize >= self.n_states) || !crate::bitset::test(&self.unsafe_words, state as usize)
+        (state as usize >= self.n_states)
+            || !crate::bitset::test(&self.unsafe_words, state as usize)
     }
 
     /// Number of unsafe (excluded) states in the compiled set.
@@ -191,7 +188,10 @@ mod tests {
         assert!(!ss.is_safe(2));
         assert!(ss.is_safe(1));
         assert_eq!(ss.depth_reached(), 0);
-        assert!(!ss.saturated(), "seed frontier unexpanded at bound → not saturated");
+        assert!(
+            !ss.saturated(),
+            "seed frontier unexpanded at bound → not saturated"
+        );
     }
 
     #[test]

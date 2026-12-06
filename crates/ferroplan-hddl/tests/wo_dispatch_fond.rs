@@ -12,7 +12,10 @@
 use ferroplan::planning_runtime::PlannerLimits;
 use ferroplan::solve_hddl;
 
-const DOMAIN_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../domains/wo-dispatch-fond.hddl");
+const DOMAIN_PATH: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../domains/wo-dispatch-fond.hddl"
+);
 const PROBLEM_PATH: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../domains/wo-dispatch-fond.problem.hddl"
@@ -72,7 +75,8 @@ fn sound_domain_yields_closed_strong_cyclic_policy() {
         "no tier-offer-sent action in policy: {acts:?}"
     );
     assert!(
-        acts.iter().any(|a| a == "accept-reactive-hire" || a == "request-new-provider"),
+        acts.iter()
+            .any(|a| a == "accept-reactive-hire" || a == "request-new-provider"),
         "fallback lease actions missing: {acts:?}"
     );
     // Closure: every policy entry carries its outcome branches (FOND policy

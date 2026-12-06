@@ -131,6 +131,23 @@ use std::sync::Mutex;
 
 const WASI_TEXT_FIELD_BYTES: usize = 1024 * 1024;
 const WASI_JSON_FIELD_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum host-supplied buffer length (bytes) accepted by `fp_alloc` and
+/// `fp_call`. The `(ptr, len)` pair is host-controlled, and `len` drives both
+/// the allocation (`fp_alloc`) and the copy-out (`fp_call`), so it is capped
+/// before either happens. Equal to `WASI_JSON_FIELD_BYTES`: anything larger
+/// could never pass `dispatch`'s own input limit anyway.
+///
+/// - `fp_alloc(len > FP_MAX_REQUEST_BYTES)` returns null (the ABI's
+///   existing allocation-failure signal).
+/// - `fp_call(ptr, len > FP_MAX_REQUEST_BYTES)` never reads `ptr` and
+///   returns an error envelope with code [`FP_LIMIT_INPUT_CODE`]. The
+///   buffer is not freed (a `len` that no `fp_alloc` could have issued
+///   cannot be trusted as a `Layout`).
+pub const FP_MAX_REQUEST_BYTES: usize = WASI_JSON_FIELD_BYTES;
+
+/// Error code for over-limit host input; same code `dispatch` already uses.
+pub const FP_LIMIT_INPUT_CODE: &str = "FP_LIMIT_INPUT";
 const WASI_MAX_THINK_EVALS: usize = 1_000_000;
 const WASI_MAX_THINK_MEMORY_MB: usize = 2_048;
 
@@ -192,7 +209,7 @@ fn insert_session(session: WasiSession) -> Result<u64, String> {
 /// returns null (the host never allocates empty requests).
 #[no_mangle]
 pub extern "C" fn fp_alloc(len: usize) -> *mut u8 {
-    if len == 0 {
+    if len == 0 || len > FP_MAX_REQUEST_BYTES {
         return std::ptr::null_mut();
     }
     match Layout::from_size_align(len, 1) {
@@ -234,14 +251,24 @@ pub unsafe extern "C" fn fp_dealloc(ptr: *mut u8, len: usize) {
 /// by `fp_alloc`/`fp_call` with exactly this `len`.
 #[no_mangle]
 pub unsafe extern "C" fn fp_call(ptr: *mut u8, len: usize) -> u64 {
-    let input: Vec<u8> = if ptr.is_null() || len == 0 {
+    let oversize = len > FP_MAX_REQUEST_BYTES;
+    let input: Vec<u8> = if ptr.is_null() || len == 0 || oversize {
         Vec::new()
     } else {
         let copied = unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec();
         fp_dealloc(ptr, len);
         copied
     };
-    let out = dispatch(&input).unwrap_or_else(|message| {
+    let dispatched = if oversize {
+        serde_json::to_vec(&err_json(
+            FP_LIMIT_INPUT_CODE,
+            "request length exceeds the WASI adapter input limit",
+        ))
+        .map_err(|e| e.to_string())
+    } else {
+        dispatch(&input)
+    };
+    let out = dispatched.unwrap_or_else(|message| {
         serde_json::to_vec(&err_json("FP_ADAPTER", &message)).unwrap_or_else(|_| {
             b"{\"error\":{\"code\":\"FP_ADAPTER\",\"message\":\"internal: response serialization failed\",\"retryable\":false}}".to_vec()
         })

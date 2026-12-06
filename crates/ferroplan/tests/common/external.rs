@@ -67,7 +67,10 @@ pub fn differential_run_dir() -> PathBuf {
 /// marker before returning, so `scripts/run_ignored_with_census.sh` can
 /// count silent skips and refuse a vacuous green ignored run.
 pub fn corpus_gate_skip(test_name: &str, what: &str, path: &Path) {
-    println!("CORPUS-CENSUS|SKIP|{test_name}|{what} absent at {}", path.display());
+    println!(
+        "CORPUS-CENSUS|SKIP|{test_name}|{what} absent at {}",
+        path.display()
+    );
 }
 
 /// Corpus-gate census marker (RUN side): the same test, when it actually
