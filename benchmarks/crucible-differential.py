@@ -94,8 +94,20 @@ def rs(cmd, path, budget):
 
 def main():
     if not os.path.exists(BIN):
-        sys.exit(f"{BIN} not built -- "
-                 "cargo build --release -p crucible-publish (in crucible/)")
+        print(f"{BIN} not built -- "
+              "cargo build --release -p crucible-publish (in crucible/)",
+              file=sys.stderr)
+        sys.exit(2)  # SUBJECT_MISSING
+    # Exit taxonomy: 0 PASS / 1 FAIL / 2 SUBJECT_MISSING / 3 LOUD_SKIP.
+    # A missing select binary is decided before any work or ledger write, so
+    # the ledger can never silently omit the select transform.
+    if "select" in TRANSFORMS and not any(
+            os.path.exists(os.path.join(ROOT, "crucible", "target", d, "crucible"))
+            for d in ("debug", "release")):
+        print("LOUD_SKIP select: crucible binary not built -- "
+              "cargo build -p crucible (in crucible/); no ledger written",
+              file=sys.stderr)
+        sys.exit(3)
     ledger, agree, mismatch, rows_checked = [], 0, [], 0
 
     for path, budget in boards():
@@ -176,7 +188,9 @@ def main():
                     ledger.append({"artifact": track, "transform": "select",
                                    "verdict": "MISMATCH"})
         else:
-            print("SKIP select: crucible binary not built", file=sys.stderr)
+            # Unreachable: the binary is checked up front. Kept loud, not silent.
+            print("LOUD_SKIP select: crucible binary not built", file=sys.stderr)
+            return 3
 
     with open(OUT, "w") as f:
         for row in ledger:

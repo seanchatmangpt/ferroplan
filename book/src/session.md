@@ -71,7 +71,7 @@ only as `set_fact` drift, never as plan steps; loop-side policies (masking
 exchanges a rival's plan has already claimed, say) compose on top of it.
 The [`bazaar_live` example](https://github.com/seanchatmangpt/ferroplan/blob/main/crates/ferroplan/examples/bazaar_live.rs)
 runs the whole tick loop — the
-[browser demo replays a real run](./demo/bazaar-live.html).
+Browser demo page removed 2026-10-13 (demo/ pages deleted from book/src); the replayed run is described above.
 
 ## The scheduled world
 
