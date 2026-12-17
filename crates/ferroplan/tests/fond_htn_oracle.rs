@@ -19,10 +19,12 @@
 //!    parse failure is recorded in the goldens as
 //!    `{"ferroplan": "parse-gap", "reason": "<verbatim error>"}` and the
 //!    test asserts that gap classification stays true.
-//! 3. **`ORACLE_MISMATCH_*` tests** (`#[ignore]`d) — one per harvested
-//!    semantic disagreement. The goldens keep both sides' verdicts; these
-//!    tests pin the *ferroplan* side live (the oracle side is the committed
-//!    fact) so any behavior change on either reconciliation path trips.
+//! 3. **`ORACLE_MISMATCH_micro_sense`** (runs by default) — pins the last
+//!    harvested semantic disagreement still carried as a named pin (the
+//!    healed drop-retry/recurse pins were promoted to the agreement tests
+//!    below). The goldens keep both sides' verdicts; the test pins the
+//!    *ferroplan* side live (the oracle side is the committed fact) so any
+//!    behavior change on either reconciliation path trips.
 //!
 //! ## Compatibility matrix (parser grammar vs koala-dialect constructs)
 //!
@@ -317,7 +319,7 @@ fn in_repo_fixtures_match_recorded_ferroplan_outcomes() {
 /// Ledger consistency: where the goldens claim agreement, both recorded
 /// statuses must be equal; where they claim disagreement, both
 /// `ORACLE_MISMATCH` sides must differ — and every disagreement must have a
-/// dedicated `#[ignore]`d `ORACLE_MISMATCH_*` test in this file.
+/// dedicated `ORACLE_MISMATCH_*` test in this file.
 #[test]
 fn goldens_agreement_ledger_is_consistent() {
     let runs = goldens();
@@ -443,7 +445,9 @@ fn external_corpus_koala_rover() {
 }
 
 // ---------------------------------------------------------------------------
-// Layer 3: harvested semantic disagreements (#[ignore]d per ticket scope 5)
+// Layer 3: harvested semantic disagreements (ticket scope 5 pins; the
+// healed drop-retry/recurse pins were promoted to always-on agreement
+// tests, and the remaining ORACLE_MISMATCH_micro_sense pin runs by default)
 // ---------------------------------------------------------------------------
 
 /// DISAGREEMENT (drop-retry shape), healed by ticket fond-htn-58: at base
@@ -486,8 +490,9 @@ fn micro_drop_retry_agrees_with_oracle() {
 /// the semantics differ. Also documents: koala's grounder panics on the
 /// bare-`:precondition (not …)` dialect (`no entry found for key`,
 /// task_defs.rs:30) — the fixture uses `(and (not …))`.
+/// The ignore pin is dropped: this runs by default, pinning the live
+/// ferroplan SOLVED side; koala's refusal is the committed golden record.
 #[test]
-#[ignore = "recorded oracle mismatch: koala strong (acyclic) semantics vs ferroplan strong-cyclic fixpoint"]
 fn ORACLE_MISMATCH_micro_sense() {
     let dir = Path::new(FIXTURE_DIR);
     let run = goldens()
