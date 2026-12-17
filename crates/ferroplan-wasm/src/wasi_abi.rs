@@ -2800,8 +2800,7 @@ mod tests {
             retry_loop_problem_json, TRANSPORT_ONEOF_EMPTY_DOMAIN, TRANSPORT_ONEOF_EMPTY_PROBLEM,
         };
         use serde_json::{json, Value};
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::sync::Arc;
+        use std::sync::{Arc, Condvar, Mutex, PoisonError};
         use std::time::{Duration, Instant};
 
         /// Ticket scope: N=40 worker threads, 100 iterations per thread.
@@ -3034,11 +3033,20 @@ mod tests {
         /// Deadlock falsifier: the ticket bounds the test wall at 120 s and
         /// Rust's harness has no per-test timeout, so a detached monitor
         /// hard-exits the test binary if the budget blows — a hang must
-        /// fail the gate loudly, never wedge it.
-        fn arm_deadlock_watchdog(done: Arc<AtomicBool>) {
+        /// fail the gate loudly, never wedge it. The monitor parks on a
+        /// Condvar: wait_timeout paces its wakeups (the runtime owns time,
+        /// so this pacing is SLEEP-CLASS: SCHEDULING, never a poll-sleep),
+        /// and completion does lock + store + notify_all so the monitor
+        /// wakes immediately instead of at the next 100 ms tick.
+        fn arm_deadlock_watchdog(done: Arc<(Mutex<bool>, Condvar)>) {
             std::thread::spawn(move || {
                 let start = Instant::now();
-                while !done.load(Ordering::Relaxed) {
+                let (flag, monitor) = &*done;
+                let mut completed = flag.lock().unwrap_or_else(PoisonError::into_inner);
+                loop {
+                    if *completed {
+                        break;
+                    }
                     if start.elapsed() > WALL_BUDGET {
                         eprintln!(
                             "fond-htn-29: concurrency stress exceeded the {WALL_BUDGET:?} wall \
@@ -3046,9 +3054,22 @@ mod tests {
                         );
                         std::process::exit(101);
                     }
-                    std::thread::sleep(Duration::from_millis(100));
+                    // Paced wakeup: wait_timeout parks the monitor; the
+                    // runtime owns time (SLEEP-CLASS: SCHEDULING).
+                    let (guard, _wake) = monitor
+                        .wait_timeout_while(completed, Duration::from_millis(100), |c| !*c)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    completed = guard;
                 }
             });
+        }
+
+        /// Completion signal for the deadlock falsifier: store under the
+        /// flag mutex, then notify_all so the parked monitor wakes at once.
+        fn signal_watchdog_done(done: &Arc<(Mutex<bool>, Condvar)>) {
+            let (flag, monitor) = &**done;
+            *flag.lock().unwrap_or_else(PoisonError::into_inner) = true;
+            monitor.notify_all();
         }
 
         /// The mixed workload: hddl_solve (micro Transport oneof-empty
@@ -3128,7 +3149,7 @@ mod tests {
         fn stress_forty_threads_mixed_round_robin_every_result_matches_the_single_threaded_golden()
         {
             let goldens = compute_goldens();
-            let done = Arc::new(AtomicBool::new(false));
+            let done = Arc::new((Mutex::new(false), Condvar::new()));
             arm_deadlock_watchdog(done.clone());
             let started = Instant::now();
             std::thread::scope(|scope| {
@@ -3138,7 +3159,7 @@ mod tests {
                 }
             });
             let wall = started.elapsed();
-            done.store(true, Ordering::Relaxed);
+            signal_watchdog_done(&done);
             assert!(
                 wall < WALL_BUDGET,
                 "stress wall {wall:?} must stay under the ticket's 120 s budget"
@@ -3156,7 +3177,7 @@ mod tests {
         #[test]
         fn stress_half_malformed_traffic_cannot_corrupt_the_adjacent_solving_threads() {
             let goldens = compute_goldens();
-            let done = Arc::new(AtomicBool::new(false));
+            let done = Arc::new((Mutex::new(false), Condvar::new()));
             arm_deadlock_watchdog(done.clone());
             let started = Instant::now();
             std::thread::scope(|scope| {
@@ -3246,7 +3267,7 @@ mod tests {
                 }
             });
             let wall = started.elapsed();
-            done.store(true, Ordering::Relaxed);
+            signal_watchdog_done(&done);
             assert!(
                 wall < WALL_BUDGET,
                 "adversarial stress wall {wall:?} must stay under the ticket's 120 s budget"

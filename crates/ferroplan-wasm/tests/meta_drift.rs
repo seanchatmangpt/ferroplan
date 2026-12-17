@@ -143,7 +143,9 @@ const PINNED_COURT_FILES: &[&str] = &[
     "copy_drift.rs",
     "dfcm_browser_parity.rs",
     "free_arity_drift.rs",
+    "l18_abi_bounds.rs",
     "meta_drift.rs",
+    "no_sleep_gate_test.rs",
     "pack_content_pin.rs",
     "pin_drift.rs",
 ];
