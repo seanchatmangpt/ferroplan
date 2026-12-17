@@ -1,49 +1,49 @@
 # Competition standings
 
-Three fields, three years, one ledger. ferroplan runs against
-International Planning Competitions **IPC-5 (2006)**, **IPC-6
-(2008)**, and **IPC-7 (2011)** — every deterministic satisficing
-track plus the sequential optimal tracks, swept at standard budgets (60 s classical / 30 s temporal,
-three concurrent jobs), every plan checked against
-[VAL](https://github.com/KCL-Planning/VAL) before it counts. The
-tables below are GENERATED (`python3 benchmarks/standings.py`)
-straight from the per-instance sweep logs, re-run against the final
-binary at every release cut. No hand edits. The numbers stand on
-their own.
+ferroplan measures itself on 32 IPC boards — every deterministic track it
+can enter from **IPC-5 (2006)** through **IPC-2026**: classical
+satisficing, temporal, PDDL3 preferences and constraints, net-benefit,
+numeric, the multi-core track under its wall-clock rule, and seven optimal
+tracks where coverage is proof rate. Budgets are 60 s per instance (300 s
+for the one official-budget agile entry), one thread, two instances at a
+time on the sweep box, every reported plan externally validated by
+[VAL](https://github.com/KCL-Planning/VAL). The tables below are
+GENERATED from the raw per-instance sweep logs (`python3
+benchmarks/standings.py`, and the crucible's own renderer must agree with
+it byte for byte) and are refreshed against the final binary at every
+release cut — scoreboards defend themselves.
 
-Two honesty markers run through the boards:
+Three kinds of honesty markers appear throughout:
 
-- **Reference-scored**: checked against the official competition
-  field. The IPC-5 preference boards pull from the vendored official
-  results archive (`benchmarks/IPC5-results.tgz` — provenance in
-  `benchmarks/ATTRIBUTION.md`): per-instance `MetricValue`s for
-  SGPlan5, HPlan-P, MIPS-XXL, MIPS-BDD, the rest of the 2006 field.
-  The headline: **ferroplan beats SGPlan5 — the track winner —
-  24W/4T/10L on the qualitative suite**, taking rovers, storage, and
-  tpp outright, splitting openstacks (first pass of the graft, scored
-  against a stale 0.8-era ledger, read 12/3/23 — the correction sits
-  on the board where it happened). The IPC-5 propositional track is
-  scored on plan length against the archive field.
-- **Coverage-only**: no aligned reference yet. Either no official
-  per-instance archive is vendored (IPC-6/7), or the runner doesn't
-  capture the track's quality currency (makespan, for the 2006 time
-  tracks — a named debt, not an oversight).
+- **Reference-scored** means scored against the official competition
+  field. The IPC-5 preference boards are scored from the vendored official
+  results archive (`benchmarks/IPC5-results.tgz` — see
+  `benchmarks/ATTRIBUTION.md` for provenance) by the IPC quality score
+  against SGPlan5's own `; MetricValue`, the currency those tracks were
+  ranked on: level with the winner on rows, behind on points, and the
+  table says so. The IPC-5 propositional, time and metric-time tracks are
+  quality-scored by plan length and makespan against the archive field;
+  the 2018 and 2023 classical boards against the best-known bounds.
+- **Coverage-only** means no aligned reference exists: no official
+  per-instance archive is vendored for IPC-6/7 and the 2014 corpus, and
+  the constraints board records no quality currency.
+- **vs field** (in [`STANDINGS.md`](https://github.com/seanchatmangpt/ferroplan/blob/main/STANDINGS.md))
+  is a coverage-RATE placement against the competition's actual entrants
+  at ~1/30th of the official budget — a floor, not a result;
+  `docs/ipc-rankings.md` holds the provenance.
 
-Failure classes, counted per unsolved instance: `timeout` (budget ran
-out), `mem-cap` (hit the address-space ceiling — environmental,
-logged apart from engine verdicts), `engine-reject/error` (rejected on
-sight — feature gaps like the four timed modal operators show up here
-by name), `search` (died mid-flight, budget still had room).
+Failure classes are counted per unsolved instance: `timeout` (budget
+exhausted), `mem-cap` (the runner's memory cap hit — tracked separately
+from engine verdicts), `early-exit` (the engine returned without a plan
+before its budget), `engine-reject/error` (a named rejection —
+`hold-during` / `hold-after`, or a parse error), `spawn-fail` and
+`VAL-RED` (the harness's own failures, never silently folded in).
 
-Optimal tracks are entered where `Mode::Optimal` (A* with admissible
-LM-cut) applies — the sequential and numeric `-opt` rows below — and
-scored as a proof rate: coverage counts certified optima, every plan
-VAL-checked, not satisficing plan quality. The optimal temporal track
-(`tempo-opt`) stays out of scope, and the tables say so in plain text
-rather than leaving a gap. The IPC-7 sequential multi-core track runs under its own
-competition rule (wall-clock, all cores; per-thread-count determinism
-holds) on the sweep box's 4 cores. The t8 row is flagged
-oversubscribed.
+The optimal tracks (⚖️) are entered since 0.19 under `Mode::Optimal` — A*
+with an admissible LM-cut heuristic — and their coverage IS proof rate.
+The sequential multi-core tracks are entered under their competition rule
+(wall-clock with all cores; per-thread-count determinism still holds) on
+the sweep box's 4P+6E cores, with the t8 row marked as oversubscribed.
 
 {{#include ../../benchmarks/ipc-standings.md}}
 

@@ -214,11 +214,10 @@ pub struct Domain {
     pub actions: Vec<Action>,
     pub durative_actions: Vec<DurativeAction>,
     pub constraints: Vec<Constraint>,
-    /// `:derived` rules (axioms) — signal computed, never dispatched.
-    /// Compiled away before grounding by [`crate::derived::compile`]: static
-    /// rules (body over static facts, e.g. `reachable` off the map) resolve
-    /// straight into init facts; dynamic non-recursive rules get inlined
-    /// into preconditions and goals.
+    /// `:derived` rules (axioms). Compiled away before grounding by
+    /// [`crate::derived::compile`]: static rules (body over static facts, e.g.
+    /// `reachable` from the map) become init facts; dynamic rules (body over
+    /// facts some action changes) are not yet supported and return an error.
     pub derived: Vec<DerivedRule>,
     /// The shared monitor-transition block (0.8 Phase 2,
     /// docs/roadmap-0.8.md): fully-ground `Effect::When` transitions wired

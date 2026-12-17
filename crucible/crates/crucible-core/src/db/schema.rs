@@ -19,7 +19,7 @@
 use rusqlite::Connection;
 
 /// The schema version this binary writes.
-pub const USER_VERSION: i32 = 8;
+pub const USER_VERSION: i32 = 11;
 
 /// Refusing to open, with the numbers a human needs to know which binary to run.
 #[derive(Debug, thiserror::Error)]
@@ -510,6 +510,46 @@ ALTER TABLE run ADD COLUMN demoted INTEGER;
 PRAGMA user_version = 8;
 COMMIT;
 "#;
+/// v9 (0.29 Phase 0.4): the child's `ru_maxrss` from `wait4`, in bytes -- the
+/// TRUE peak resident set, beside the watchdog's SAMPLED `peak_rss`. Two
+/// cut28 rows banked as solved at 4.5 and 5.9 GB under a 6 GB cap had peaked
+/// at 6.6 and 6.4; the sample fell between two readings. NULL on every row
+/// before this column and on runs that never reached `wait4`.
+const V9: &str = r#"
+BEGIN;
+ALTER TABLE run ADD COLUMN max_rss INTEGER;
+PRAGMA user_version = 9;
+COMMIT;
+"#;
+/// v10 (0.29 Phase 0.5): how many of our own planners were attached when the
+/// canary read -- its WIDTH. The canary pauses them for its two seconds, but
+/// a chip that has been running nine planners is throttled whether they are
+/// paused or not: at width 9-10 it read 1.5x its SOLO baseline on an idle box
+/// at 00:30, every packed pass owed every solo row, and the owed rows were
+/// re-run packed into the same reading -- a loop, not a slow box. The factor
+/// is now read against the box's own line at that width (`sweep::Canary`),
+/// which needs the width on the record. NULL on every reading before this
+/// column; a calibration reading is width 0.
+const V10: &str = r#"
+BEGIN;
+ALTER TABLE canary ADD COLUMN width INTEGER;
+PRAGMA user_version = 10;
+COMMIT;
+"#;
+/// v11 (0.30 Phase 0.3): the FOREIGN load the canary read beside -- the
+/// named-competitor total of the box sample taken just before the read, in
+/// percent of a core. The 0.29 cycle calibrated its baseline beside a game
+/// (2.58 s), a stray grounding (1.775 s) and Spotlight (1.27 s) against an
+/// idle line of 0.520 s; each made the night lenient, and `canary_baseline`'s
+/// percentile then carried the slow readings into the next sweep's line. A
+/// reading stamped at or above the clean line is left out of the baseline
+/// percentile; NULL (every reading before this column) is kept, as before.
+const V11: &str = r#"
+BEGIN;
+ALTER TABLE canary ADD COLUMN foreign_pcpu REAL;
+PRAGMA user_version = 11;
+COMMIT;
+"#;
 
 /// Bring `conn` up to [`USER_VERSION`], or refuse to touch it.
 pub fn migrate(conn: &Connection) -> Result<(), MigrateError> {
@@ -553,6 +593,24 @@ pub fn migrate(conn: &Connection) -> Result<(), MigrateError> {
     if found < 8 {
         conn.execute_batch(V8)
             .map_err(|source| MigrateError::Sql { version: 8, source })?;
+    }
+    if found < 9 {
+        conn.execute_batch(V9)
+            .map_err(|source| MigrateError::Sql { version: 9, source })?;
+    }
+    if found < 10 {
+        conn.execute_batch(V10)
+            .map_err(|source| MigrateError::Sql {
+                version: 10,
+                source,
+            })?;
+    }
+    if found < 11 {
+        conn.execute_batch(V11)
+            .map_err(|source| MigrateError::Sql {
+                version: 11,
+                source,
+            })?;
     }
     Ok(())
 }

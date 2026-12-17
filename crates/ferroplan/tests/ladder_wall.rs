@@ -195,6 +195,9 @@ fn run_child(scenario: &str) -> (String, String, f64) {
     cmd.args(["--exact", "ladder_rungs_pay_the_wall", "--nocapture"])
         .env("LADDER_WALL_CHILD", scenario)
         .env("FF_WALL_DEBUG", "1");
+    // This fixture pins the LADDER's slices; the partition rung (0.30 Lane
+    // 6, tests/partition_rung.rs) is opt-in and must stay unset here.
+    cmd.env_remove("FF_PARTITION_RUNG");
     match scenario {
         "capped" => {
             cmd.env("FF_TIME_LIMIT", "3");
@@ -211,16 +214,23 @@ fn run_child(scenario: &str) -> (String, String, f64) {
             // The tetris shape (0.22 Phase 5A a1): light is stood down so
             // the scenario pins the LAMA rung itself — the light rung's
             // own slice legs sit above. EHC bails on its own here (the
-            // mutex pair dead-ends its lookahead in milliseconds).
-            cmd.env("FF_TIME_LIMIT", "5").env("FF_NO_NOVLIGHT", "1");
+            // mutex pair dead-ends its lookahead in milliseconds). Plain
+            // LAMA by the hatch: the ladder's default LAMA slot is
+            // novelty-first since 0.31 Lane B and walks the corridor in
+            // milliseconds (`tests/bfws.rs` pins that); the slice is the
+            // pin here, and only the grinding form reaches it.
+            cmd.env("FF_TIME_LIMIT", "5")
+                .env("FF_NO_NOVLIGHT", "1")
+                .env("FF_LAMA_NOV", "0");
         }
         "no-rung-wallcap" => {
             // The permanent RED record (the FF_NO_EHC_WALLCAP pattern):
-            // unsliced LAMA grinds its 400k-eval budget straight through
-            // the armed wall before the ladder moves on.
+            // unsliced plain LAMA grinds its 400k-eval budget straight
+            // through the armed wall before the ladder moves on.
             cmd.env("FF_TIME_LIMIT", "5")
                 .env("FF_NO_NOVLIGHT", "1")
-                .env("FF_NO_RUNG_WALLCAP", "1");
+                .env("FF_NO_RUNG_WALLCAP", "1")
+                .env("FF_LAMA_NOV", "0");
         }
         "ground-wall" => {
             // 0.22 Phase 2 lever 1: grounding must exit HONESTLY at a
@@ -294,7 +304,11 @@ fn ladder_rungs_pay_the_wall() {
             // debug fixture only recreated the false-pass, not a faster
             // one. n=30 reliably overruns on both profiles (checkpoint
             // fires 1.0-1.7 s in, every run).
-            "ground-wall" | "ground-wall-hatched" => bindstorm(30),
+            // 56 objects since 0.32 Lane G: the enumeration asks a literal
+            // by integer key, and the 30-object storm (24 M leaf checks,
+            // seconds of string building until then) grounds in 0.17 s --
+            // under the 1 s wall it was built to overrun.
+            "ground-wall" | "ground-wall-hatched" => bindstorm(56),
             other => panic!("unknown scenario {other}"),
         };
         let opts = ferroplan::Options {

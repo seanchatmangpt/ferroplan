@@ -9,6 +9,7 @@
 - [Non-deterministic hierarchical planning (FOND-HTN)](./fond-htn.md)
 - [Game embedding (the Session)](./session.md)
 - [Architecture](./architecture.md)
+  - [Architecture atlas (interactive)](./atlas.md)
 - [Workspace crates](./crates.md)
 - [PDDL3 preferences](./pddl3.md)
 - [Metric quality & invariants](./metric-quality.md)

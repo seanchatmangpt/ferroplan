@@ -1,18 +1,18 @@
 //! PDDL3 trajectory-constraint ENFORCEMENT (0.7, docs/roadmap-0.7.md).
 //!
-//! 0.4.1 through 0.6, every `(:constraints ...)` block got parsed and then
-//! shot down clean. 0.7 cuts a narrower fence, operator by operator: the
-//! six untimed modal operators (`always`, `sometime`, `at-most-once`,
-//! `sometime-after`, `sometime-before`, `at end`) compile down into small
-//! **monitor automata** riding the state trajectory — fresh 0-ary monitor
-//! facts flipped by `Effect::When` conditional effects welded onto every
-//! real action (the grounder and heuristic already know how to eat this).
-//! A HARD constraint's acceptance rides into the goal, conjoined; a SOFT
+//! From 0.4.1 to 0.6 every `(:constraints ...)` block was parsed and then
+//! cleanly REJECTED. 0.7 narrows that fence operator-by-operator: the six
+//! untimed modal operators (`always`, `sometime`, `at-most-once`,
+//! `sometime-after`, `sometime-before`, `at end`) compile into small
+//! **monitor automata** over state trajectories — fresh 0-ary monitor facts
+//! transitioned by `Effect::When` conditional effects appended to every real
+//! action (the grounder and heuristic already handle everything this emits).
+//! A HARD constraint's acceptance is conjoined into the goal; a SOFT
 //! `(preference name ...)` constraint (Phase 2) becomes a goal-side
 //! `(preference name <acceptance>)`, priced by the PDDL3 metric machinery
 //! like any native goal preference. Anything this build cannot enforce
 //! (`hold-during` / `hold-after`; timed operators on a clockless CLASSICAL
-//! domain; a soft constraint on a temporal domain) keeps a rejection that
+//! domain) keeps a rejection that
 //! NAMES the operator — the "never silently ignore" contract is narrowed,
 //! never deleted.
 //!
@@ -58,46 +58,44 @@
 //! before a constrained plan is returned (`temporal`'s monitor audit;
 //! red ⇒ the search continues instead of shipping a VAL-red plan).
 //!
-//! THE OBSERVATION OFFSET (load-bearing): `PackedTask::apply` reads
-//! conditional-effect conditions off the SOURCE state, so a monitor riding
-//! action a_k is watching S_{k-1}, one step behind. The trajectory
-//! S_0..S_n gets covered three ways — S_0 by compile-time evaluation
-//! against init (this module), S_0..S_{n-1} by the per-action `When`s, and
-//! S_n by the END construction below (0.8) or a goal-side formula
-//! (`FF_NO_TRAJ_END=1`, the 0.7 shape). For `sometime-before` that one-step
-//! lag is exactly what gives "strictly earlier" its teeth. Every
-//! transition condition on one monitor fact stays mutually exclusive, so
-//! the add-wins conflict rule can never co-fire a set and a clear on the
-//! same bit.
+//! THE OBSERVATION OFFSET (load-bearing): `PackedTask::apply` evaluates
+//! conditional-effect conditions against the SOURCE state, so a monitor
+//! riding action a_k observes S_{k-1}. The trajectory S_0..S_n is covered
+//! three ways — S_0 by compile-time evaluation against init (this module),
+//! S_0..S_{n-1} by the per-action `When`s, and S_n by the END construction
+//! below (0.8) or a goal-side formula (`FF_NO_TRAJ_END=1`, the 0.7 shape).
+//! For `sometime-before` the one-step lag implements "strictly earlier"
+//! exactly. All transition conditions on one monitor fact are mutually
+//! exclusive, so the add-wins conflict rule can never co-fire a set and a
+//! clear of the same bit.
 //!
 //! THE END CONSTRUCTION (0.8, docs/roadmap-0.8.md Phase 1): a HARD
-//! monitor's S_n acceptance check used to ride into the goal conjoined,
-//! and several operators throw disjunctions into that mix — the grounder
-//! compiles a disjunctive goal into one synthetic REACH-GOAL operator per
-//! DNF disjunct, EXPONENTIAL in the monitor count (storage hard fixture:
-//! 3^10 = 59,049 ops, docs/roadmap-0.7.md Phase 1, on record). Since 0.8
-//! the acceptance rides a forced-terminal synthetic action instead: every
-//! real action needs the init-true phase fact `TRAJ-PLANNING` standing;
-//! one synthetic 0-ary action `TRAJ-END` strikes it, raises `TRAJ-ENDED`,
-//! and carries one `Effect::When` latch per hard monitor (condition = that
-//! monitor's acceptance over its bits plus the S_n body, add =
-//! `TRAJ{i}-ACC`). Because `When` conditions read the SOURCE state,
-//! `TRAJ-END` firing after the last real action is watching exactly S_n.
-//! The compiled goal comes out all positive literals — original goal ∧
-//! `TRAJ-ENDED` ∧ the ACC facts — so the goal-DNF product never fires
-//! again: cost runs LINEAR in monitors (2-3 conditional latches each, on
-//! ONE op). SOFT acceptance doesn't move: `(preference name <acc>)`
-//! wrappers stay parked in the goal with their S_n bodies intact — they're
-//! invisible to the classical grounder's DNF, and the whole PDDL3 metric
-//! stack keeps pricing them exactly as before, which is why the 0.7
-//! deferral risk simply dissolves. The synthetic `TRAJ-END` step gets
-//! stripped from every reported plan by the callers who ran this gate —
-//! planner/api filter it by display name, conditionally, never touching
-//! the constraint-free path.
+//! monitor's S_n acceptance check used to be conjoined into the goal, and
+//! several operators contribute disjunctions — the grounder compiles a
+//! disjunctive goal into one synthetic REACH-GOAL operator per DNF
+//! disjunct, EXPONENTIAL in the monitor count (storage hard fixture:
+//! 3^10 = 59,049 ops, docs/roadmap-0.7.md Phase 1 Recorded). Since 0.8 the
+//! acceptance rides a forced-terminal synthetic action instead: every real
+//! action requires the init-true phase fact `TRAJ-PLANNING`; one synthetic
+//! 0-ary action `TRAJ-END` deletes it, adds `TRAJ-ENDED`, and carries one
+//! `Effect::When` latch per hard monitor (condition = that monitor's
+//! acceptance over monitor bits + the S_n body, add = `TRAJ{i}-ACC`).
+//! Because `When` conditions read the SOURCE state, `TRAJ-END` fired after
+//! the last real action observes exactly S_n. The compiled goal is then
+//! all positive literals — original goal ∧ `TRAJ-ENDED` ∧ the ACC facts —
+//! so the goal-DNF product never fires: cost is LINEAR in monitors (2-3
+//! conditional latches each, on ONE op). SOFT acceptance does not move:
+//! `(preference name <acc>)` wrappers stay in the goal with their S_n
+//! bodies intact (they are invisible to the classical grounder's DNF, and
+//! the whole PDDL3 metric stack keeps pricing them unchanged — the exact
+//! reason the 0.7 deferral risk dissolves). The synthetic `TRAJ-END` step
+//! is stripped from every reported plan by the callers that ran this gate
+//! (planner/api filter it by display name, conditionally — never on the
+//! constraint-free path).
 //!
-//! The independent verifier stays clear of this compilation entirely:
-//! `verify.rs` folds the ORIGINAL constraint semantics over its own replay
-//! (see [`Fold`]), so the oracle never depends on the compiled monitors.
+//! The independent verifier does NOT use this compilation: `verify.rs` folds
+//! the ORIGINAL constraint semantics over its replay (see [`Fold`]), so the
+//! oracle stays independent of the compiled monitors.
 
 use std::collections::{HashMap, HashSet};
 
@@ -106,10 +104,10 @@ use crate::types::{
     Action, AssignOp, CompOp, Constraint, Domain, Effect, Expr, Formula, Problem, Sym,
 };
 
-/// Display name of the forced-terminal acceptance action (the 0.8 END
-/// construction). Callers who ran [`gate`] strip ops carrying this display
-/// name from reported plans; the reserved-name check fences it against
-/// user collision whenever a `(:constraints ...)` block exists.
+/// Display name of the forced-terminal acceptance action (0.8 END
+/// construction). Callers that ran [`gate`] strip ops with this display
+/// from reported plans; the name is fenced against user collision by the
+/// reserved-name check whenever a `(:constraints ...)` block exists.
 pub const END_ACTION: &str = "TRAJ-END";
 
 /// The search-maintained decision-epoch clock fluent (0.24 Phase 4 — stage
@@ -142,28 +140,56 @@ pub enum Traj {
     AlwaysWithin(f64, Formula, Formula),
 }
 
-/// The task's constraint sets, expanded: `Forall` quantifiers ground out,
-/// `And` flattened flat, hard and soft (`preference`-wrapped) split clean.
+/// The expanded constraint sets of a task: `Forall` quantifiers grounded,
+/// `And` flattened, hard and soft (`preference`-wrapped) separated.
 pub struct Expanded {
     pub hard: Vec<Traj>,
     /// `(preference name <constraint>)` INSTANCES. The quantifier-instance
-    /// line is drawn exactly where PDDL3 draws it (Gerevini & Long): a
-    /// `forall` OUTSIDE the preference multiplies INSTANCES — all sharing
-    /// the name, so `(is-violated name)` counts violated instances —
-    /// while `and`/`forall` INSIDE the preference body stays ONE instance.
-    /// The inner `Vec<Traj>` holds that body's member constraints, and the
-    /// instance goes down iff ANY member does (its weight counts at most
-    /// once). Anonymous preferences get a deterministic generated name
-    /// (`TRAJPREF{n}` in source order), same convention as goal-preference
-    /// handling. Enforced since Phase 2: [`compile`] lowers each instance
-    /// to monitors plus ONE goal-side `(preference name <acceptance>)`,
-    /// priced by the metric machinery.
+    /// boundary is exactly PDDL3's (Gerevini & Long): a `forall` OUTSIDE the
+    /// preference multiplies INSTANCES (all sharing the name, so
+    /// `(is-violated name)` counts violated instances), while `and`/`forall`
+    /// INSIDE the preference body stay ONE instance — the inner `Vec<Traj>`
+    /// holds that body's member constraints, and the instance is violated
+    /// iff ANY member is (it contributes its weight at most once). Anonymous
+    /// preferences get a deterministic generated name (`TRAJPREF{n}` in
+    /// source order), mirroring goal-preference handling. Enforced since
+    /// Phase 2: [`compile`] lowers each instance to monitors plus ONE
+    /// goal-side `(preference name <acceptance>)` priced by the metric
+    /// machinery.
     pub soft: Vec<(String, Vec<Traj>)>,
 }
 
-/// Expand and check a task's `(:constraints ...)` trees. Errors name the
-/// unsupported operator — the timed family — or the malformed nesting.
+/// Expand and validate a task's `(:constraints ...)` trees. Errors name the
+/// unsupported operator (the timed family) or the malformed nesting.
 pub fn expand(domain: &Domain, problem: &Problem) -> Result<Expanded, String> {
+    expand_with(domain, problem, None)
+}
+
+/// [`expand`] with the static simplification applied AS EACH MEMBER IS
+/// PRODUCED (0.29 Lane 4), instead of over the whole materialised set
+/// afterwards. The result is byte-identical to `expand` followed by
+/// `simplify_static`; what changes is the peak: storage-qualitative i20
+/// expands 2.3 million preference instances of which 98 % are statically
+/// accepted, and materialising every expanded body before dropping it took
+/// the process past 6 GB before any plan existed. A member the simplifier
+/// accepts is never stored; an instance keeps its (possibly empty) member
+/// list, exactly as the post-hoc pass left it.
+pub fn expand_simplified(domain: &Domain, problem: &Problem) -> Result<Expanded, String> {
+    match static_simplifier(domain, problem) {
+        Some(simp) => expand_with(domain, problem, Some(&*simp)),
+        None => expand(domain, problem),
+    }
+}
+
+type Simplifier<'a> = &'a dyn Fn(&Traj) -> Option<Traj>;
+/// The owned form [`static_simplifier`] hands out.
+type BoxedSimplifier = Box<dyn Fn(&Traj) -> Option<Traj>>;
+
+fn expand_with(
+    domain: &Domain,
+    problem: &Problem,
+    simp: Option<Simplifier<'_>>,
+) -> Result<Expanded, String> {
     let objs = crate::ground::objects_by_type(domain, problem);
     let mut out = Expanded {
         hard: Vec::new(),
@@ -171,22 +197,21 @@ pub fn expand(domain: &Domain, problem: &Problem) -> Result<Expanded, String> {
     };
     let mut anon = 0usize;
     for c in domain.constraints.iter().chain(problem.constraints.iter()) {
-        walk(c, &objs, &HashMap::new(), &mut anon, &mut out)?;
+        walk(c, &objs, &HashMap::new(), &mut anon, &mut out, simp)?;
     }
     Ok(out)
 }
 
-/// Ground the FORMULA-level quantifiers of a formula — `forall` unrolls
-/// into a conjunction, `exists` into a disjunction over the type's
-/// objects. The IPC-5 qualitative suite buries these inside modal operators
-/// (storage/tpp/trucks, e.g. `(sometime-before (exists (?c - crate) ...)
-/// ...)`), and the simple-preferences goals bury them inside preference
-/// bodies; expanding keeps every monitor transition ground for the
-/// grounder and makes the verifier's own evaluation exact (its formula
-/// evaluator never binds quantifiers — `verify.rs` calls this for
-/// goal-preference scoring too). An empty type still yields the right
-/// constants: `forall` collapses to true (`And []`), `exists` to false
-/// (`Or []`).
+/// Ground the FORMULA-level quantifiers of a formula (`forall` → a
+/// conjunction, `exists` → a disjunction over the type's objects). The IPC-5
+/// qualitative suite nests these inside modal operators (storage/tpp/trucks,
+/// e.g. `(sometime-before (exists (?c - crate) ...) ...)`), and the
+/// simple-preferences goals nest them inside preference bodies; expanding
+/// keeps every monitor transition ground for the grounder AND makes the
+/// verifier's evaluation exact (its formula evaluator does not bind
+/// quantifiers — `verify.rs` calls this for goal-preference scoring too).
+/// An empty type yields the correct constants: `forall` → true (`And []`),
+/// `exists` → false (`Or []`).
 pub(crate) fn expand_quantifiers(f: &Formula, objs: &HashMap<Sym, Vec<Sym>>) -> Formula {
     match f {
         Formula::Forall(vars, inner) => Formula::And(
@@ -390,7 +415,7 @@ pub(crate) fn statically_dead_soft_nodes(domain: &Domain, problem: &Problem) -> 
                 // One TEXTUAL node; dead iff ANY binding's ANY member is.
                 let mut dead = false;
                 let mut members = Vec::new();
-                if walk_members(inner, objs, binding, &mut members).is_ok() {
+                if walk_members(inner, objs, binding, &mut members, None).is_ok() {
                     dead = members.iter().any(dead_member);
                 }
                 out.push(dead);
@@ -479,18 +504,19 @@ fn walk(
     binding: &HashMap<Sym, Sym>,
     anon: &mut usize,
     out: &mut Expanded,
+    simp: Option<Simplifier<'_>>,
 ) -> Result<(), String> {
     match c {
         Constraint::And(v) => {
             for x in v {
-                walk(x, objs, binding, anon, out)?;
+                walk(x, objs, binding, anon, out, simp)?;
             }
         }
         Constraint::Forall(vars, inner) => {
             for combo in combos(vars, objs) {
                 let mut b = binding.clone();
                 b.extend(combo);
-                walk(inner, objs, &b, anon, out)?;
+                walk(inner, objs, &b, anon, out, simp)?;
             }
         }
         Constraint::Pref(name, inner) => {
@@ -503,40 +529,52 @@ fn walk(
             // binding): `and`/`forall` INSIDE the body collect into the
             // instance's member list — violated iff any member is.
             let mut members = Vec::new();
-            walk_members(inner, objs, binding, &mut members)?;
+            walk_members(inner, objs, binding, &mut members, simp)?;
             out.soft.push((name, members));
         }
         _ => {
             let mut members = Vec::new();
-            walk_members(c, objs, binding, &mut members)?;
+            walk_members(c, objs, binding, &mut members, simp)?;
             out.hard.extend(members);
         }
     }
     Ok(())
 }
 
-/// Pull the ground member constraints out of one constraint tree — the
-/// inside of a preference body, or a hard modal subtree. A preference
-/// nested inside a preference is malformed here; PDDL3 gives it no
-/// semantics at all.
+/// Collect the ground member constraints of one constraint tree (the inside
+/// of a preference body, or a hard modal subtree). Nested preferences are
+/// malformed here — PDDL3 gives them no semantics.
 fn walk_members(
     c: &Constraint,
     objs: &HashMap<Sym, Vec<Sym>>,
     binding: &HashMap<Sym, Sym>,
     members: &mut Vec<Traj>,
+    simp: Option<Simplifier<'_>>,
 ) -> Result<(), String> {
     let sub = |f: &Formula| expand_quantifiers(&subst_formula(f, binding), objs);
+    // Every member goes through the simplifier AS IT IS PRODUCED (0.29 Lane
+    // 4): one the simplifier accepts (statically true) is never stored, and
+    // a survivor is stored in its simplified form -- exactly what
+    // [`simplify_static`] would have done to the materialised list.
+    let push = |members: &mut Vec<Traj>, t: Traj| match simp {
+        Some(s) => {
+            if let Some(t) = s(&t) {
+                members.push(t);
+            }
+        }
+        None => members.push(t),
+    };
     match c {
         Constraint::And(v) => {
             for x in v {
-                walk_members(x, objs, binding, members)?;
+                walk_members(x, objs, binding, members, simp)?;
             }
         }
         Constraint::Forall(vars, inner) => {
             for combo in combos(vars, objs) {
                 let mut b = binding.clone();
                 b.extend(combo);
-                walk_members(inner, objs, &b, members)?;
+                walk_members(inner, objs, &b, members, simp)?;
             }
         }
         Constraint::Pref(_, _) => {
@@ -546,23 +584,23 @@ fn walk_members(
                     .into(),
             )
         }
-        Constraint::Always(f) => members.push(Traj::Always(sub(f))),
-        Constraint::Sometime(f) => members.push(Traj::Sometime(sub(f))),
-        Constraint::AtMostOnce(f) => members.push(Traj::AtMostOnce(sub(f))),
-        Constraint::SometimeAfter(a, b) => members.push(Traj::SometimeAfter(sub(a), sub(b))),
-        Constraint::SometimeBefore(a, b) => members.push(Traj::SometimeBefore(sub(a), sub(b))),
-        Constraint::AtEnd(f) => members.push(Traj::AtEnd(sub(f))),
+        Constraint::Always(f) => push(members, Traj::Always(sub(f))),
+        Constraint::Sometime(f) => push(members, Traj::Sometime(sub(f))),
+        Constraint::AtMostOnce(f) => push(members, Traj::AtMostOnce(sub(f))),
+        Constraint::SometimeAfter(a, b) => push(members, Traj::SometimeAfter(sub(a), sub(b))),
+        Constraint::SometimeBefore(a, b) => push(members, Traj::SometimeBefore(sub(a), sub(b))),
+        Constraint::AtEnd(f) => push(members, Traj::AtEnd(sub(f))),
         Constraint::Within(t, f) => {
             if *t < 0.0 {
                 return Err(neg_bound_err("within"));
             }
-            members.push(Traj::Within(*t, sub(f)));
+            push(members, Traj::Within(*t, sub(f)));
         }
         Constraint::AlwaysWithin(t, a, b) => {
             if *t < 0.0 {
                 return Err(neg_bound_err("always-within"));
             }
-            members.push(Traj::AlwaysWithin(*t, sub(a), sub(b)));
+            push(members, Traj::AlwaysWithin(*t, sub(a), sub(b)));
         }
         Constraint::HoldDuring(_, _, _) => return Err(timed_err("hold-during")),
         Constraint::HoldAfter(_, _) => return Err(timed_err("hold-after")),
@@ -690,7 +728,7 @@ impl<'a> Fold<'a> {
         }
     }
 
-    /// The verdict, once the last state has come in.
+    /// The verdict once the final state has been observed.
     pub fn accepted(&self) -> bool {
         match self.traj {
             Traj::Always(_) => self.ok,
@@ -707,7 +745,7 @@ impl<'a> Fold<'a> {
         }
     }
 
-    /// The operator's name in plain speech, for verifier reports.
+    /// Human name of the operator (for verifier reports).
     pub fn op_name(&self) -> &'static str {
         match self.traj {
             Traj::Always(_) => "always",
@@ -722,35 +760,59 @@ impl<'a> Fold<'a> {
     }
 }
 
-/// STATIC SIMPLIFICATION — planner-side only; the verifier keeps folding
-/// the unsimplified [`expand`] output, so the oracle stays clean of this.
-/// Partially evaluate every constraint body against the facts that can
-/// never change (`pddl3::peval_static` — static predicates settled by
-/// init, `(= a b)` by symbol equality, connectives folded), then DROP any
-/// instance whose fold verdict is statically ACCEPTED across every
-/// trajectory. This is the only reason the qualitative storage instances
-/// compile at all: p03's `forall (?c1 ?c2 - crate ?s1 ?s2 - storearea)
-/// (always (imply (... static connected/compatible ...) ...))` expands
-/// quadratically, but ~90%+ of the instances simplify down to `always
-/// true` — skip the drop and each one survives as a monitor with a `When`
-/// transition riding EVERY action, and grounding OOMs a 15 GB container.
-/// Survivors keep their simplified body (a cheaper `When` DNF). A
-/// statically-VIOLATED instance (`always false`, say) is NEVER dropped —
-/// the monitors still have to enforce and price it. `FF_PREF_NO_STATIC=1`
-/// restores the blind expansion, the same hatch the goal-preference pass
-/// uses.
-fn simplify_static(exp: &mut Expanded, domain: &Domain, problem: &Problem) {
-    if std::env::var("FF_PREF_NO_STATIC").is_ok() {
+/// STATIC SIMPLIFICATION (planner-side only — the verifier keeps folding the
+/// unsimplified [`expand`] output, so the oracle stays independent): partially
+/// evaluate every constraint body against the facts that can never change
+/// (`pddl3::peval_static` — static predicates decided by init, `(= a b)` by
+/// symbol equality, connectives folded), then DROP instances whose fold
+/// verdict is statically ACCEPTED in every trajectory. This is what makes the
+/// qualitative storage instances compile at all: p03's
+/// `forall (?c1 ?c2 - crate ?s1 ?s2 - storearea) (always (imply (... static
+/// connected/compatible ...) ...))` expands quadratically, but ~90%+ of the
+/// instances simplify to `always true` — without the drop, each surviving as
+/// a monitor with a `When` transition on EVERY action, grounding OOMs a
+/// 15 GB container. Survivors keep the simplified body (cheaper `When` DNF).
+/// A statically-VIOLATED instance (e.g. `always false`) is NEVER dropped —
+/// the monitors must enforce/price it. `FF_PREF_NO_STATIC=1` restores the
+/// blind expansion (the same hatch as the goal-preference pass).
+pub fn simplify_static(exp: &mut Expanded, domain: &Domain, problem: &Problem) {
+    let Some(simp) = static_simplifier(domain, problem) else {
         return;
+    };
+    let h0 = exp.hard.len();
+    let m0: usize = exp.soft.iter().map(|(_, ms)| ms.len()).sum();
+    exp.hard = exp.hard.iter().filter_map(&*simp).collect();
+    for (_, members) in exp.soft.iter_mut() {
+        *members = members.iter().filter_map(&*simp).collect();
+    }
+    let m1: usize = exp.soft.iter().map(|(_, ms)| ms.len()).sum();
+    if std::env::var("FF_RES_DEBUG").is_ok() && (exp.hard.len(), m1) != (h0, m0) {
+        eprintln!(
+            "[P3] constraint static simplification: dropped {} of {} hard, {} of {} soft member(s)",
+            h0 - exp.hard.len(),
+            h0,
+            m0 - m1,
+            m0
+        );
+    }
+}
+
+/// The static member simplifier, as a value (0.29 Lane 4): `None` under
+/// `FF_PREF_NO_STATIC`. [`simplify_static`] applies it after the fact over a
+/// materialised expansion; [`expand_simplified`] applies it to each member
+/// as it is produced, so an accepted member is never stored.
+fn static_simplifier(domain: &Domain, problem: &Problem) -> Option<BoxedSimplifier> {
+    if std::env::var("FF_PREF_NO_STATIC").is_ok() {
+        return None;
     }
     let statics = crate::pddl3::static_predicates(domain);
     let init: std::collections::HashSet<(Sym, Vec<Sym>)> =
         problem.init_atoms.iter().cloned().collect();
-    let peval = |f: &Formula| crate::pddl3::peval_static(f, &statics, &init);
-    let t = |f: &Formula| matches!(f, Formula::True);
-    let fa = |f: &Formula| matches!(f, Formula::False);
-    // Simplify bodies; `None` = statically accepted on every trajectory.
-    let simp = |traj: &Traj| -> Option<Traj> {
+    Some(Box::new(move |traj: &Traj| -> Option<Traj> {
+        let peval = |f: &Formula| crate::pddl3::peval_static(f, &statics, &init);
+        let t = |f: &Formula| matches!(f, Formula::True);
+        let fa = |f: &Formula| matches!(f, Formula::False);
+
         match traj {
             Traj::Always(f) => match peval(f) {
                 f if t(&f) => None,
@@ -806,40 +868,18 @@ fn simplify_static(exp: &mut Expanded, domain: &Domain, problem: &Problem) {
                 }
             }
         }
-    };
-    let h0 = exp.hard.len();
-    let m0: usize = exp.soft.iter().map(|(_, ms)| ms.len()).sum();
-    exp.hard = exp.hard.iter().filter_map(&simp).collect();
-    // Soft: simplify each instance's MEMBERS. An instance whose members all
-    // drop is statically SATISFIED — it stays in the list with an empty
-    // member vec (compile lowers it to `(preference name true)`), so the
-    // pref-instance count the optimizer reports never shrinks; only the
-    // monitor machinery for it disappears.
-    for (_, members) in exp.soft.iter_mut() {
-        *members = members.iter().filter_map(&simp).collect();
-    }
-    let m1: usize = exp.soft.iter().map(|(_, ms)| ms.len()).sum();
-    if std::env::var("FF_RES_DEBUG").is_ok() && (exp.hard.len(), m1) != (h0, m0) {
-        eprintln!(
-            "[P3] constraint static simplification: dropped {} of {} hard, {} of {} soft member(s)",
-            h0 - exp.hard.len(),
-            h0,
-            m0 - m1,
-            m0
-        );
-    }
+    }))
 }
 
-/// Turn away any input whose own names collide with the generated
-/// monitor namespace. A user predicate named `TRAJ0-VIOL`, say, would
-/// intern to the SAME grounded fact as a monitor bit — a user effect could
-/// then silently clear a hard-constraint violation, exactly the failure
-/// class the "never silently ignore" contract exists to forbid. Same risk
-/// for a user preference literally named `TRAJPREF{n}`: it would alias an
-/// anonymous constraint-preference's generated name in the
-/// `(is-violated ...)` namespace. Both get rejected BY NAME — only when a
-/// `(:constraints ...)` block is present. This runs from `compile`, never
-/// touching the constraint-free no-op path.
+/// Reject inputs whose own names collide with the generated monitor
+/// namespace. A user predicate named e.g. `TRAJ0-VIOL` would intern to the
+/// SAME grounded fact as a monitor bit, so a user effect could silently
+/// clear a hard-constraint violation — the exact failure class the "never
+/// silently ignore" contract forbids. Likewise a user preference literally
+/// named `TRAJPREF{n}` would alias an anonymous constraint-preference's
+/// generated name in the `(is-violated ...)` namespace. Both are rejected
+/// BY NAME (only when a `(:constraints ...)` block is present — this runs
+/// from `compile`, never on the constraint-free no-op path).
 fn reject_reserved_names(domain: &Domain, problem: &Problem) -> Result<(), String> {
     let monitor_fact = |n: &str| -> bool {
         // The 0.8 END-construction phase facts are 0-ary and fixed-name.
@@ -946,12 +986,12 @@ fn reject_reserved_names(domain: &Domain, problem: &Problem) -> Result<(), Strin
     Ok(())
 }
 
-/// Cut the synthetic [`END_ACTION`] step out of a grounded op sequence
-/// before any reporting surface lays eyes on it. Callers apply this only
-/// when [`gate`] compiled the task — never on the constraint-free path,
-/// where a user action can legitimately carry any name at all (the fence
-/// in [`reject_reserved_names`] runs only when a `(:constraints ...)`
-/// block exists, on purpose).
+/// Remove the synthetic [`END_ACTION`] step from a grounded op sequence
+/// before any reporting surface sees it. Callers apply this IFF [`gate`]
+/// compiled the task — never on the constraint-free path, where a user
+/// action may legitimately carry any name (the fence in
+/// [`reject_reserved_names`] only runs when a `(:constraints ...)` block
+/// exists, deliberately).
 pub(crate) fn strip_end(task: &crate::packed::PackedTask, ops: &mut Vec<usize>) {
     ops.retain(|&oi| task.op_display[oi] != END_ACTION);
 }
@@ -967,9 +1007,8 @@ pub(crate) fn strip_end(task: &crate::packed::PackedTask, ops: &mut Vec<usize>) 
 /// (0.23 Phase 2 — see [`crate::temporal`]'s solve path). `Err(msg)` = a
 /// NAMED rejection — `hold-during` / `hold-after` (both paths; grepped
 /// absent from the whole 2006 corpus), `within` / `always-within` on a
-/// CLASSICAL domain (no clock to read — zero 2006 rows live there), a soft
-/// `(preference ...)` constraint on a durative domain (the 0.25
-/// complex-preferences entry), or the `FF_CONSTRAINTS_REJECT=1` hatch,
+/// CLASSICAL domain (no clock to read — zero 2006 rows live there), or the
+/// `FF_CONSTRAINTS_REJECT=1` hatch,
 /// which restores the 0.4.1 blanket rejection byte-for-byte (it restores
 /// *rejection*, never ignoring).
 pub fn gate(domain: &Domain, problem: &Problem) -> Result<Option<(Domain, Problem)>, String> {
@@ -982,8 +1021,9 @@ pub fn gate(domain: &Domain, problem: &Problem) -> Result<Option<(Domain, Proble
     }
     if crate::temporal::is_temporal(domain) {
         // 0.23 Phase 2: the untimed operators are enforced on the temporal
-        // path too. The gate VETS (reserved names, no timed operators, no
-        // soft constraints) and passes the pair through unchanged — the
+        // path too (timed operators since 0.24, soft constraints since
+        // 0.25). The gate VETS (reserved names, expansion) and passes the
+        // pair through unchanged — the
         // compile has to ride the snap-compiled classical task, which does
         // not exist yet at this altitude.
         vet_temporal(domain, problem)?;
@@ -996,10 +1036,9 @@ pub fn gate(domain: &Domain, problem: &Problem) -> Result<Option<(Domain, Proble
 /// monitor compile (0.23 Phase 2; timed operators since 0.24 Phase 4):
 /// reserved-name fences (including the durative action list, which
 /// [`reject_reserved_names`] cannot see), expansion (which rejects
-/// `hold-during` / `hold-after` BY NAME and accepts the rest), and the soft
-/// fence — `(preference ...)`-wrapped constraints, timed bodies included,
-/// need the PDDL3 metric machinery on the temporal path (the
-/// complex-preferences unlock, 0.25's entry) and are still rejected.
+/// `hold-during` / `hold-after` BY NAME and accepts the rest). Soft
+/// (`preference`-wrapped) constraints pass since 0.25 Phase 2; see the
+/// comment at the end of the body.
 fn vet_temporal(domain: &Domain, problem: &Problem) -> Result<(), String> {
     reject_reserved_names(domain, problem)?;
     if domain.durative_actions.iter().any(|a| a.name == END_ACTION) {
@@ -1061,7 +1100,9 @@ fn compile_inner(
     timed: bool,
 ) -> Result<(Domain, Problem), String> {
     reject_reserved_names(domain, problem)?;
-    let mut exp = expand(domain, problem)?;
+    // Simplified AS IT EXPANDS (0.29 Lane 4): the peak is the kept members,
+    // not the materialised field. Byte-identical to `expand` + `simplify_static`.
+    let mut exp = expand_simplified(domain, problem)?;
     if !timed {
         if let Some(op) = first_timed(&exp) {
             return Err(classical_timed_err(op));
@@ -1503,27 +1544,26 @@ fn eval_init_expr(e: &crate::types::Expr, p: &Problem) -> Option<f64> {
 
 #[cfg(test)]
 mod grounding_cost {
-    //! Heavy fixtures, docs/roadmap-0.7.md Phase 1 acceptance: the
-    //! grounding cost of a hard-`(:constraints ...)` overlay riding
-    //! vendored IPC-5 instances — conditional-effect count and grounding
-    //! wall time, measured against the unconstrained input. Run it with
+    //! Heavy fixtures per docs/roadmap-0.7.md Phase 1 acceptance: the
+    //! grounding cost of a hard-`(:constraints ...)` overlay on vendored
+    //! IPC-5 instances — conditional-effect count and grounding wall time
+    //! vs. the unconstrained input. Run with
     //! `cargo test -p ferroplan --release --lib grounding_cost -- --ignored --nocapture`
     //!
-    //! On record (0.8 Phase 1, the END construction, docs/roadmap-0.8.md):
+    //! Recorded (0.8 Phase 1, the END construction, docs/roadmap-0.8.md):
     //! the goal-DNF product is GONE — storage p05 with 10 at-most-once
-    //! monitors dropped 59,969 ops (59,049 REACH-GOAL) down to 921 ops
+    //! monitors dropped 59,969 ops (59,049 REACH-GOAL) -> 921 ops
     //! (0 REACH-GOAL, one TRAJ-END), ground ~2.2 s -> ~0.8 s; trucks p03
     //! with 3 monitors 1,083 (18 REACH-GOAL) -> 1,066. Conditional-effect
     //! counts grew only by the linear ACC latches (3 per at-most-once
     //! monitor: storage 36,800 -> 36,830). The remaining monitor x op
-    //! When-product (36,830 cond effects) is Phase 2's target now. The
-    //! asserts below LOCK the one-extra-op shape — a goal-DNF regression
-    //! would re-explode it.
+    //! When-product (36,830 cond effects) is Phase 2's target. The asserts
+    //! below LOCK the one-extra-op shape: a goal-DNF regression re-explodes it.
 
-    /// Parse, gate (compiling any constraints), ground, then report
+    /// Parse, gate (compiling any constraints), ground, and report
     /// `(ops, facts, conditional effects, ground millis)`. Also prints the
-    /// monitor count and how many ops are synthetic REACH-GOAL disjunct
-    /// ops — the goal-DNF cost of the monitors' S_n acceptance checks.
+    /// monitor count and how many ops are synthetic REACH-GOAL disjunct ops —
+    /// the goal-DNF cost of the monitors' S_n acceptance checks.
     fn measure(dom: &str, prob: &str, label: &str) -> (usize, usize, usize, u128) {
         let d = crate::parser::parse_domain(dom).expect("domain");
         let p = crate::parser::parse_problem(prob).expect("problem");
@@ -1548,8 +1588,7 @@ mod grounding_cost {
         (task.n_ops, task.n_facts, cond, ms)
     }
 
-    /// Slot a `(:constraints ...)` block in right before the problem's
-    /// final paren.
+    /// Insert a `(:constraints ...)` block before the problem's final paren.
     fn overlay(prob: &str, constraints: &str) -> String {
         let i = prob.rfind(')').expect("problem has a closing paren");
         format!("{}(:constraints {}){}", &prob[..i], constraints, &prob[i..])

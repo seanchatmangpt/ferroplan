@@ -6,9 +6,9 @@ timeout 60s/instance, jobs 2, mode auto. Plans externally validated with VAL. ST
 |---|---|---|---|---|
 | ipc-2006/openstacks-metric-time | 20/20 | 1504 | 5.2s | 20/20 |
 | ipc-2006/openstacks-metric-time-strips | 20/20 | 1504 | 5.2s | 20/20 |
-| ipc-2006/pathways-metric-time | 0/30 | 0 | 0.0s | 0/0 |
-| ipc-2006/pipesworld-metric-time | 10/50 | 155 | 327.1s | 10/10 |
-| ipc-2006/rovers-metric-time | 6/40 | 85 | 31.0s | 6/6 |
-| ipc-2006/tpp-metric-time | 8/40 | 223 | 214.8s | 8/8 |
+| ipc-2006/pathways-metric-time | 8/30 | 971 | 138.5s | 8/8 |
+| ipc-2006/pipesworld-metric-time | 41/50 | 1704 | 796.4s | 41/41 |
+| ipc-2006/rovers-metric-time | 23/40 | 970 | 280.5s | 23/23 |
+| ipc-2006/tpp-metric-time | 8/40 | 211 | 174.6s | 8/8 |
 
-total coverage: **64/200**
+total coverage: **120/200**

@@ -391,8 +391,11 @@ struct Node {
     father: usize,
     op: usize,
     g: usize,
-    /// Landmarks struck along the route so far (0.11 Phase 3, `w_lm`
-    /// only — stays empty, no allocation, when the term is dark).
+    /// The path's accumulated per-op penalty (0.29 Lane 1), in key units;
+    /// zero everywhere without an [`OP_PENALTY`] table.
+    pen: i64,
+    /// Landmarks accepted along the path (0.11 Phase 3, `w_lm` only;
+    /// empty — no allocation — when the term is off).
     lm_acc: Vec<u64>,
 }
 
@@ -520,6 +523,39 @@ pub(crate) fn wall_deadline() -> Option<(crate::clock::Clock, f64)> {
     *WALL.get_or_init(|| None)
 }
 
+/// The whole armed wall in seconds -- the tighter of the process limit and
+/// the per-call budget -- `None` when neither is set. The ladder table
+/// (0.31 Lane A, `ladder.rs`) scales its reference-wall seconds by this.
+pub(crate) fn wall_total_secs() -> Option<f64> {
+    let env = WALL.get_or_init(|| None).map(|(_, s)| s);
+    let call = call_budget().deadline.map(|(_, s)| s);
+    match (env, call) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (x, None) => x,
+        (None, y) => y,
+    }
+}
+
+thread_local! {
+    /// THE RUNG THAT SOLVED (0.31 Phase 0.5): `narrate_rung`'s name, kept
+    /// for the JSON notes so a matrix row can say which rung produced its
+    /// plan without `FF_WALL_DEBUG`'s stderr. Taken by `api.rs` once per
+    /// solve; never read by the search.
+    static SOLVED_BY: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) fn note_solved_by(rung: &str) {
+    SOLVED_BY.with(|s| *s.borrow_mut() = Some(rung.to_string()));
+}
+
+/// The rung that produced the last plan on this thread, cleared by the
+/// read. `None` when no rung narrated (the portfolio and partition routes
+/// write their own notes).
+pub(crate) fn take_solved_by() -> Option<String> {
+    SOLVED_BY.with(|s| s.borrow_mut().take())
+}
+
 /// THE PER-CALL BUDGET (0.28): what THIS `solve` may spend, and a flag the
 /// caller can flip to stop it.
 ///
@@ -554,6 +590,35 @@ thread_local! {
         const { std::cell::RefCell::new(CallBudget { deadline: None, cancel: None }) };
 }
 
+thread_local! {
+    /// THE WALL THE NEXT LADDER IS HANDED (0.30 Lane 6). The ladder's
+    /// affordability gate (`plan_avoiding`, "a bounded rung only while more
+    /// than 40 % remains") reads the fraction against the WHOLE wall: the
+    /// 0.22 shape, written when the ladder always started at the whole
+    /// wall less grounding. The partition rung runs before it on half of
+    /// what is left, so a ladder entered after the rung's hand-down starts
+    /// at ~49 % and loses every bounded rung the moment EHC's quarter is
+    /// spent -- openstacks i30, solved at 5 s on 0.29.0, fell unsolved at
+    /// 60 s on the first board read. The rung sets this to the seconds it
+    /// hands down; the ladder takes it (once) and judges affordability
+    /// against it. Never set when the rung did not run, so every other
+    /// ladder entry is byte-identical.
+    static LADDER_BASE: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
+}
+
+/// The partition rung's hand-down: the ladder entered next on this thread
+/// judges its bounded rungs against `secs`, the wall it is handed.
+pub(crate) fn hand_ladder_wall(secs: f64) {
+    LADDER_BASE.with(|b| b.set(Some(secs)));
+}
+
+/// The hand-down as it stands on this thread, cleared by the read. The
+/// parallel portfolio (0.31 Lane A′) takes it on the thread that received
+/// it and re-hands it on its ladder worker's.
+pub(crate) fn take_ladder_base() -> Option<f64> {
+    LADDER_BASE.with(|b| b.take())
+}
+
 /// This thread's current call budget (default = unarmed = byte-identical to
 /// every shape before 0.28).
 pub(crate) fn call_budget() -> CallBudget {
@@ -584,6 +649,19 @@ pub(crate) fn arm_call_budget(
         cancel,
     };
     CALL_BUDGET.with(|b| *b.borrow_mut() = budget);
+    CallBudgetGuard
+}
+
+/// Arm a WORKER thread with a budget it INHERITS (0.31 Lane A′, the
+/// parallel rung portfolio): the parent's deadline as it stands — the
+/// clock does not restart — and the portfolio's own stop flag in place of
+/// the caller's, which the parent mirrors into it while it waits. Same
+/// guard, same clearing on every exit.
+pub(crate) fn arm_call_budget_inherited(
+    deadline: Option<(crate::clock::Clock, f64)>,
+    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> CallBudgetGuard {
+    CALL_BUDGET.with(|b| *b.borrow_mut() = CallBudget { deadline, cancel });
     CallBudgetGuard
 }
 
@@ -956,6 +1034,34 @@ impl SatGuidance {
     }
 }
 
+thread_local! {
+    /// A per-op penalty table for the searches inside [`with_op_penalty`]
+    /// (0.29 Lane 1). `None` everywhere else, which is the byte-identical
+    /// path: no node reads it.
+    static OP_PENALTY: std::cell::RefCell<Option<std::sync::Arc<[i64]>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f` with best-first charging `table[op]` (key units: the heap key
+/// is `w_g * g + w_h * h + ...`, so a unit of `w_g` is one step) on every
+/// path through `op`. The polish prices the held preferences a candidate's
+/// plan would break: an op that makes a kept-false atom true costs that
+/// preference's weight, so the search prefers the plan that breaks the
+/// fewest, and the pricing afterwards says whether the trade paid. EHC and
+/// the other rungs ignore the table; the caller runs best-first alone.
+pub fn with_op_penalty<R>(table: std::sync::Arc<[i64]>, f: impl FnOnce() -> R) -> R {
+    let prev = OP_PENALTY.with(|p| p.replace(Some(table)));
+    struct Restore(Option<std::sync::Arc<[i64]>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let prev = self.0.take();
+            OP_PENALTY.with(|p| *p.borrow_mut() = prev);
+        }
+    }
+    let _r = Restore(prev);
+    f()
+}
+
 /// Solve toward an ARBITRARY (sub)goal from an arbitrary start state over a
 /// shared grounded task — the reusable subplanner entry point for SGPlan-style
 /// partition-and-resolve. `search` is the whole-task convenience wrapper.
@@ -1053,11 +1159,16 @@ pub fn search_from(
     if !clms.is_empty() {
         clm_accept_into(&mut root_clm, &clms, &init);
     }
+    // The per-op penalty table, if a caller scoped one (0.29 Lane 1): the
+    // polish prices the held preferences a candidate's plan would break as
+    // op costs, so best-first prefers the plan that breaks the fewest.
+    let penalty: Option<std::sync::Arc<[i64]>> = OP_PENALTY.with(|p| p.borrow().clone());
     let mut nodes: Vec<Node> = vec![Node {
         state: init.clone(),
         father: usize::MAX,
         op: usize::MAX,
         g: 0,
+        pen: 0,
         lm_acc: root_clm,
     }];
     // Deferred evaluation: a node's priority is set from its PARENT's h at
@@ -1368,7 +1479,8 @@ pub fn search_from(
                 capped: true,
             };
         }
-        for h in hs.iter().flatten() {
+        for (i, h) in hs.iter().enumerate() {
+            let Some(h) = h else { continue };
             if *h < best {
                 best = *h;
                 advance.push(*h);
@@ -1377,6 +1489,62 @@ pub fn search_from(
                         "htrace: best_h {h} at {evaluated} evaluated ({:.3} s)",
                         c.elapsed_secs()
                     );
+                    // `FF_HTRACE=2`: the state that set the new best, by
+                    // its depth and its defined fluents (0.30 Lane 2b: the
+                    // consumption charge's plateau at h = 1 on ztalloc is
+                    // read from WHICH state reads 1, not from the number).
+                    if std::env::var("FF_HTRACE").is_ok_and(|v| v.trim() == "2") {
+                        let n = &nodes[popped[i]];
+                        let fluents: Vec<String> = task
+                            .fluent_names
+                            .iter()
+                            .zip(n.state.fv.iter().zip(n.state.fdef.iter()))
+                            .filter(|(_, (_, d))| **d)
+                            .map(|(name, (v, _))| format!("{name}={v}"))
+                            .collect();
+                        eprintln!("htrace:   at g {} with {}", n.g, fluents.join(" "));
+                    }
+                    // `FF_HTRACE=3`: the state AND the relaxed plan the
+                    // extraction selects from it -- which ops, and how many
+                    // firings each is charged (0.30 Lane 2b: whether the
+                    // plateau at (4096, 1, 1, 1, 1) is the charge's or the
+                    // linear achiever's is read from what the plan selects
+                    // for the last 169).
+                    if std::env::var("FF_HTRACE").is_ok_and(|v| v.trim() == "3") {
+                        let n = &nodes[popped[i]];
+                        let mut sc = crate::heuristic::Scratch::new(task);
+                        let plan = crate::heuristic::relaxed_plan_ops(
+                            task,
+                            &mut sc,
+                            &n.state.bits,
+                            &n.state.fv,
+                            &n.state.fdef,
+                            &task.goal_pos,
+                            &task.goal_num,
+                        );
+                        match plan {
+                            Some(ops) => {
+                                let shown: Vec<String> = ops
+                                    .iter()
+                                    .map(|&oi| {
+                                        let reps = sc.sel_reps.get(oi).copied().unwrap_or(0);
+                                        if reps > 1 {
+                                            format!("{}x{reps}", task.op_display[oi])
+                                        } else {
+                                            task.op_display[oi].to_string()
+                                        }
+                                    })
+                                    .collect();
+                                eprintln!(
+                                    "htrace:   relaxed plan at g {} ({} ops): {}",
+                                    n.g,
+                                    ops.len(),
+                                    shown.join(", ")
+                                );
+                            }
+                            None => eprintln!("htrace:   relaxed plan at g {}: dead end", n.g),
+                        }
+                    }
                 }
             }
         }
@@ -1459,6 +1627,7 @@ pub fn search_from(
                 if g >= cfg.g_bound || g >= len_bound {
                     continue; // cannot beat the length incumbent (see SearchCfg)
                 }
+                let pen = nodes[pi].pen + penalty.as_ref().map_or(0, |t| t[oi]);
                 let bucket = visited.entry(k).or_default();
                 // Orbit dedup pays canonicalization per COLLISION (the
                 // candidate once, plus each bucket occupant) — genuine
@@ -1506,6 +1675,7 @@ pub fn search_from(
                             father: pi,
                             op: oi,
                             g,
+                            pen,
                             lm_acc: acc,
                         });
                         let key = cfg.w_g * g as i64
@@ -1513,7 +1683,8 @@ pub fn search_from(
                             + cfg.w_lm * un
                             + res_term
                             + sat_pen
-                            + cost_term;
+                            + cost_term
+                            + pen;
                         heap.push(Reverse((key, idx)));
                         if cfg.pref_ops {
                             expanded.push(false);
@@ -1529,6 +1700,7 @@ pub fn search_from(
                         father: pi,
                         op: oi,
                         g,
+                        pen,
                         lm_acc: Vec::new(),
                     });
                     let key = cfg.w_g * g as i64
@@ -1536,7 +1708,8 @@ pub fn search_from(
                         + lm_term
                         + res_term
                         + sat_pen
-                        + cost_term;
+                        + cost_term
+                        + pen;
                     heap.push(Reverse((key, idx)));
                     if cfg.pref_ops {
                         expanded.push(false);
@@ -1609,6 +1782,121 @@ pub struct PlanOutcome {
     pub capped: bool,
 }
 
+/// A rung of the satisficing ladder run SOLO — the whole remaining wall,
+/// the whole eval budget, its own verdict: the matrix hatch's shape (0.31
+/// Phase 0.5, `FF_RUNG_ONLY`) and the parallel portfolio's workers (0.31
+/// Lane A′, `parallel.rs`). The rungs' eval caps inside the ladder (LAMA's
+/// 400k, the driver's 400k, novelty-light's 300k) are the LADDER's memory
+/// and sanity bounds and do not apply here: a solo rung measures what it
+/// converts given wall, the only currency the allocator spends. The
+/// best-first fallback and the ladder itself are not rungs in this sense —
+/// they are the ladder (`search::ladder`) with `ehc_first` false and true.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rung {
+    Ehc,
+    Novlight,
+    Lama,
+    /// LAMA with BFWS(f6)'s novelty-first key (0.31 Lane B).
+    LamaNov,
+    /// LAMA with the type-based queue, 16 a round (0.32 Lane S);
+    /// matrix-hatch only until its night is read.
+    LamaType,
+    /// The partitioned h-free driver, BFWS(f5) (0.22 Phase 5B).
+    Driver,
+    /// The driver with R refresh and forgetting (0.31 Lane B).
+    DriverX,
+    /// Dual BFWS's pruned front end (0.31 Lane B).
+    Front,
+    /// The 0.21 h-guided novelty rung (`FF_NOV_OLD`'s).
+    Novelty,
+    /// Greedy best-first on the red-black h alone (0.31 Lane D,
+    /// `redblack.rs`); matrix-hatch only, never in the ladder.
+    Rb,
+}
+
+impl Rung {
+    /// The matrix hatch's names, case-insensitive; `None` for anything
+    /// else (`bfs`, `partition`, `portfolio` are routes, not rungs).
+    pub fn parse(s: &str) -> Option<Rung> {
+        Some(match s.trim().to_ascii_lowercase().as_str() {
+            "ehc" => Rung::Ehc,
+            "novlight" | "novelty-light" => Rung::Novlight,
+            "lama" => Rung::Lama,
+            "lamanov" => Rung::LamaNov,
+            "lamatype" => Rung::LamaType,
+            "driver" | "novelty-driver" => Rung::Driver,
+            "driverx" => Rung::DriverX,
+            "front" => Rung::Front,
+            "novelty" => Rung::Novelty,
+            "rb" | "redblack" | "red-black" => Rung::Rb,
+            _ => return None,
+        })
+    }
+
+    /// The name the ladder narrates (`rung: solved by …`).
+    pub fn name(self) -> &'static str {
+        match self {
+            Rung::Ehc => "EHC",
+            Rung::Novlight => "novelty-light",
+            Rung::Lama => "LAMA",
+            Rung::LamaNov => "LAMA-novelty",
+            Rung::LamaType => "LAMA-typed",
+            Rung::Driver => "novelty-driver",
+            Rung::DriverX => "novelty-driverx",
+            Rung::Front => "novelty-front",
+            Rung::Novelty => "novelty",
+            Rung::Rb => "red-black",
+        }
+    }
+}
+
+/// Run one rung solo (see [`Rung`]); `threads` splits its h-evaluation as
+/// in the ladder. `None` is a hand-down, never a proof.
+pub(crate) fn run_rung(
+    task: &PackedTask,
+    threads: usize,
+    cfg: SearchCfg,
+    forbidden: &[bool],
+    rung: Rung,
+) -> Option<(Vec<usize>, usize)> {
+    match rung {
+        Rung::Ehc => ehc(task, forbidden, cfg.max_eval, cfg.deadline, Some(1.0)),
+        Rung::Novlight => {
+            crate::novelty::search_light_sliced(task, cfg.max_eval, forbidden, Some(1.0))
+        }
+        Rung::Lama => crate::lama::search(task, threads, cfg.max_eval, forbidden, None),
+        Rung::LamaNov => {
+            crate::lama::search_cfg(task, threads, cfg.max_eval, forbidden, None, true)
+        }
+        Rung::LamaType => {
+            crate::lama::search_typed(task, threads, cfg.max_eval, forbidden, None, 16)
+        }
+        Rung::Driver => crate::novelty::search_driver(
+            task,
+            cfg.max_eval,
+            forbidden,
+            None,
+            &crate::novelty::DriverCfg::plain(),
+        ),
+        Rung::DriverX => crate::novelty::search_driver(
+            task,
+            cfg.max_eval,
+            forbidden,
+            None,
+            &crate::novelty::DriverCfg::extended(),
+        ),
+        Rung::Front => crate::novelty::search_driver(
+            task,
+            cfg.max_eval,
+            forbidden,
+            None,
+            &crate::novelty::DriverCfg::front(),
+        ),
+        Rung::Novelty => crate::novelty::search(task, threads, cfg.max_eval, forbidden, None),
+        Rung::Rb => crate::redblack::run_rung(task, cfg.max_eval, forbidden, cfg.deadline),
+    }
+}
+
 /// Plan the whole task. With `ehc_first`, run enforced hill-climbing (fast on
 /// most problems) and fall back to weighted best-first if it gets stuck;
 /// otherwise run best-first directly. EHC plans are valid but not length-optimal
@@ -1620,6 +1908,21 @@ pub fn plan(
     ehc_first: bool,
     orbit: Option<&crate::orbits::OrbitMap>,
 ) -> PlanOutcome {
+    // THE PARALLEL RUNG PORTFOLIO (0.31 Lane A′, `parallel.rs`): the default
+    // at two or more threads (`FF_PARALLEL_RUNGS=0` the hatch), on the plain
+    // auto ladder of a whole-task solve only -- never under `--search bfs`,
+    // never inside the matrix hatch, and never on `plan_avoiding`'s own
+    // callers: a forbidden mask (the metric optimizer's tightening) and
+    // every `Session` think, whose `max_evaluated` contract is identical
+    // plans at any thread count. Every other entry is the ladder,
+    // byte-identical.
+    if threads >= 2
+        && ehc_first
+        && crate::parallel::enabled()
+        && std::env::var("FF_RUNG_ONLY").is_err()
+    {
+        return crate::parallel::run(task, threads, cfg, orbit).outcome;
+    }
     plan_avoiding(task, threads, cfg, ehc_first, &[], orbit)
 }
 
@@ -1632,6 +1935,22 @@ pub fn plan(
 /// structures untouched — and is dropped by `search_from`'s guard the
 /// moment a forbidden mask is in play.
 pub fn plan_avoiding(
+    task: &PackedTask,
+    threads: usize,
+    cfg: SearchCfg,
+    ehc_first: bool,
+    forbidden: &[bool],
+    orbit: Option<&crate::orbits::OrbitMap>,
+) -> PlanOutcome {
+    ladder(task, threads, cfg, ehc_first, forbidden, orbit)
+}
+
+/// THE LADDER: EHC → novelty-light → (the front end) → LAMA → the driver →
+/// the best-first fallback with its refill loop, each bounded rung on its
+/// slice of the remaining wall; with `ehc_first` false, the fallback alone.
+/// [`plan_avoiding`] enters it directly on one thread; the parallel
+/// portfolio runs it as its first worker.
+pub(crate) fn ladder(
     task: &PackedTask,
     threads: usize,
     cfg: SearchCfg,
@@ -1657,11 +1976,25 @@ pub fn plan_avoiding(
     // stale "affordable" verdict. `FF_NO_RUNG_WALLCAP=1` restores the
     // compute-once shape; without an armed limit both read `true`
     // forever, so the no-wall ladder is untouched.
-    let afford_once = wall_remaining_frac().map_or(true, |f| f > 0.4);
+    //
+    // 0.30 Lane 6: a ladder the partition rung hands down to is judged
+    // against the wall it was HANDED (`hand_ladder_wall`), not the whole
+    // wall the rung already spent half of; without the rung the base is
+    // unset and the gate is the 0.22 rule unchanged.
+    let handed = LADDER_BASE.with(|b| b.take()).filter(|s| *s > 0.0);
+    let affordable_now = move || match (wall_remaining_frac(), handed) {
+        (None, _) => true,
+        (Some(_), Some(base)) => wall_remaining_secs().map_or(true, |rem| rem / base > 0.4),
+        (Some(f), None) => f > 0.4,
+    };
+    if let (Some(base), true) = (handed, std::env::var("FF_WALL_DEBUG").is_ok()) {
+        eprintln!("wall: ladder handed {base:.2}s, bounded rungs judged against it");
+    }
+    let afford_once = affordable_now();
     let reeval_afford = rung_wallcap_on();
     let rungs_affordable = move |rung: &str| {
         let now = if reeval_afford {
-            wall_remaining_frac().map_or(true, |f| f > 0.4)
+            affordable_now()
         } else {
             afford_once
         };
@@ -1690,12 +2023,17 @@ pub fn plan_avoiding(
     // budget ⇒ `None` ⇒ byte-identical; `FF_NO_RUNG_WALLCAP=1` restores
     // the 0.21 unsliced rungs (the tetris i4 RED shape: LAMA's 400k-eval
     // budget eating the clock ahead of the rung that solves).
-    let rung_slice = |var: &str, default: f64| {
+    //
+    // 0.31 Lane A: the slice's seconds come from `ladder::slice_secs` --
+    // the explicit `var` fraction when set, else the learned table's share
+    // for `rung` (`FF_LADDER_TABLE`), else `default` of the remaining wall,
+    // which is byte-identical to 0.30.
+    let rung_slice = |rung: &str, var: &str, default: f64| {
         if rung_wallcap_on() {
             wall_remaining_secs().map(|rem| {
                 (
                     crate::clock::Clock::now(),
-                    wall_frac_env(var, default) * rem,
+                    crate::ladder::slice_secs(rung, var, default, rem),
                 )
             })
         } else {
@@ -1752,10 +2090,66 @@ pub fn plan_avoiding(
     // to name WHICH rung solved, so each rung's win is narrated on
     // stderr under the same flag. Never affects the search.
     let narrate_rung = |rung: &str| {
+        note_solved_by(rung);
         if std::env::var("FF_WALL_DEBUG").is_ok() {
             eprintln!("wall: solved by {rung}");
         }
     };
+    // THE MATRIX HATCH (0.31 Phase 0.5, docs/roadmap-0.31.md Lane A):
+    // `FF_RUNG_ONLY=<rung>` runs ONE rung of this ladder with the whole
+    // remaining wall and the whole eval budget, and returns ITS verdict --
+    // never the next rung's. The per-rung solve-time matrix the ladder
+    // table is learned from is built by running every cell of a sample
+    // once per rung this way; the rungs' eval caps (LAMA's 400k, the
+    // driver's 400k, novelty-light's 300k) are the LADDER's memory and
+    // sanity bounds and do not apply here -- the matrix measures what a
+    // rung converts given wall, which is the only currency the allocator
+    // spends. `bfs` runs the best-first fallback (with its refill loop) and
+    // nothing before it; `partition` and `portfolio` are routes, not
+    // rungs, and `api.rs` maps them to their modes before the ladder is
+    // entered. An unknown name is narrated and the ladder runs as usual
+    // (a matrix row that silently ran the whole ladder would be a row
+    // attributed to nothing).
+    let rung_only = std::env::var("FF_RUNG_ONLY")
+        .ok()
+        .map(|v| v.trim().to_ascii_lowercase())
+        .filter(|v| !v.is_empty());
+    let mut bfs_only = false;
+    if let Some(only) = rung_only.as_deref() {
+        let solo = |rung: &str, r: Option<(Vec<usize>, usize)>| -> PlanOutcome {
+            match r {
+                Some((ops, evaluated)) => {
+                    narrate_rung(rung);
+                    PlanOutcome {
+                        ops: Some(ops),
+                        evaluated,
+                        ehc_fell_back: rung != "EHC",
+                        capped: false,
+                    }
+                }
+                // A rung's `None` is a hand-down, never a proof: the text
+                // path's "proven unsolvable" must not fire on it.
+                None => PlanOutcome {
+                    ops: None,
+                    evaluated: 0,
+                    ehc_fell_back: rung != "EHC",
+                    capped: true,
+                },
+            }
+        };
+        match only {
+            "bfs" | "fallback" => bfs_only = true,
+            "partition" | "portfolio" => {}
+            other => match Rung::parse(other) {
+                Some(r) => return solo(r.name(), run_rung(task, threads, cfg, forbidden, r)),
+                None => eprintln!(
+                    "FF_RUNG_ONLY={other}: not a rung (ehc, novlight, lama, lamanov, driver, \
+                     driverx, front, novelty, rb, bfs, partition, portfolio); the ladder runs as usual"
+                ),
+            },
+        }
+    }
+    let ehc_first = ehc_first && !bfs_only;
     if ehc_first {
         if let Some((ops, evaluated)) = ehc(
             task,
@@ -1807,16 +2201,88 @@ pub fn plan_avoiding(
         // boosting keep a gradient. Bounded, so the complete weighted
         // fallback below still gets its shot; never entered under an
         // explicit --search bfs. `FF_NO_LAMA=1` restores the two-rung ladder.
+        // THE FRONT END (0.31 Lane B, `FF_NOV_FRONT=1`): Dual BFWS's pruned
+        // BFWS(f5) -- the driver with non-novel states dropped -- ahead of
+        // LAMA, polynomial and fast to fail. Off by default until the
+        // matrix prices its slice (the anti-pot: no rung slice by hand).
+        if std::env::var("FF_NOV_FRONT").is_ok_and(|v| v.trim() == "1")
+            && rungs_affordable("novelty-front")
+        {
+            const FRONT_CAP: usize = 400_000;
+            let slice = sooner_deadline(
+                rung_slice("front", "FF_FRONT_WALL_FRAC", 0.15),
+                cfg.deadline,
+            );
+            if let Some((ops, evaluated)) = crate::novelty::search_driver(
+                task,
+                FRONT_CAP.min(cfg.max_eval),
+                forbidden,
+                slice,
+                &crate::novelty::DriverCfg::front(),
+            ) {
+                narrate_rung("novelty-front");
+                return PlanOutcome {
+                    ops: Some(ops),
+                    evaluated,
+                    ehc_fell_back: true,
+                    capped: false,
+                };
+            }
+        }
         if std::env::var("FF_NO_LAMA").is_err() && rungs_affordable("LAMA") {
             const LAMA_CAP: usize = 400_000;
-            if let Some((ops, evaluated)) = crate::lama::search(
+            // NOVELTY-FIRST LAMA (0.31 Lane B): the same rung with BFWS(f6)'s
+            // key, the ladder's default since the Lane B read of 2026-11-01
+            // (+54 net on the six boards' 1,970 cells with the driver's R
+            // refresh and forgetting beside it); `FF_LAMA_NOV=0` is the hatch
+            // back to plain LAMA.
+            let lama_nov = !std::env::var("FF_LAMA_NOV").is_ok_and(|v| v.trim() == "0");
+            if let Some((ops, evaluated)) = crate::lama::search_cfg(
                 task,
                 threads,
                 LAMA_CAP.min(cfg.max_eval),
                 forbidden,
-                sooner_deadline(rung_slice("FF_LAMA_WALL_FRAC", 0.25), cfg.deadline),
+                sooner_deadline(rung_slice("lama", "FF_LAMA_WALL_FRAC", 0.25), cfg.deadline),
+                lama_nov,
             ) {
-                narrate_rung("LAMA");
+                narrate_rung(if lama_nov { "LAMA-novelty" } else { "LAMA" });
+                return PlanOutcome {
+                    ops: Some(ops),
+                    evaluated,
+                    ehc_fell_back: true,
+                    capped: false,
+                };
+            }
+        }
+        // THE TYPE-BASED QUEUE AS A RUNG OF ITS OWN (0.32 Lane S): LAMA
+        // with the type-based queue (`lama::search_typed`, 16 pops a
+        // round -- the matrix's `lamatype`), after the LAMA slot and
+        // before the driver. In the slot itself the queue cost solved
+        // cells at every pop count (child-snack 11 lost even at 4); here
+        // the slot runs as before and the rung only spends wall. Opt-in
+        // (`FF_LAMATYPE_RUNG=1`) until the ladder A/B reads it;
+        // `FF_LAMATYPE_WALL_FRAC` is its share of the remaining wall.
+        if std::env::var("FF_LAMATYPE_RUNG").is_ok_and(|v| v.trim() == "1")
+            && std::env::var("FF_NO_LAMA").is_err()
+            && rungs_affordable("LAMA-typed")
+        {
+            const LAMA_CAP: usize = 400_000;
+            // The key: novelty-first like the slot (`FF_LAMATYPE_NOV=0`
+            // for plain LAMA's, the matrix's `lamatype`).
+            let nov = !std::env::var("FF_LAMATYPE_NOV").is_ok_and(|v| v.trim() == "0");
+            if let Some((ops, evaluated)) = crate::lama::search_typed_cfg(
+                task,
+                threads,
+                LAMA_CAP.min(cfg.max_eval),
+                forbidden,
+                sooner_deadline(
+                    rung_slice("lamatype", "FF_LAMATYPE_WALL_FRAC", 0.25),
+                    cfg.deadline,
+                ),
+                16,
+                nov,
+            ) {
+                narrate_rung("LAMA-typed");
                 return PlanOutcome {
                     ops: Some(ops),
                     evaluated,
@@ -1858,7 +2324,8 @@ pub fn plan_avoiding(
             // at 0.50 it converts 2011 i1/i2/i6/i7/i11 + 2008 i18 with LAMA
             // kept, spider i1 (the arrival canary) intact and faster.
             // `FF_NOV_WALL_FRAC=0.30` restores.
-            let slice = sooner_deadline(rung_slice("FF_NOV_WALL_FRAC", 0.50), cfg.deadline);
+            let slice =
+                sooner_deadline(rung_slice("driver", "FF_NOV_WALL_FRAC", 0.50), cfg.deadline);
             let solved = if old_rung {
                 crate::novelty::search(
                     task,
@@ -2091,11 +2558,16 @@ fn ehc(
     // `FF_NO_EHC_WALLCAP=1` restores op-scaled-only. A per-call deadline
     // (0.24 Phase 5, the budget-stamped think) folds in as the
     // earliest-expiring of the two — it is not subject to the hatch.
+    // The table (0.31 Lane A, `ladder.rs`) sits between the explicit knob
+    // and the default; a caller-given `wall_frac` still wins over both.
     let slice = if std::env::var("FF_NO_EHC_WALLCAP").is_err() {
         wall_remaining_secs().map(|rem| {
             (
                 crate::clock::Clock::now(),
-                wall_frac.unwrap_or_else(|| wall_frac_env("FF_EHC_WALL_FRAC", 0.25)) * rem,
+                match wall_frac {
+                    Some(f) => f * rem,
+                    None => crate::ladder::slice_secs("ehc", "FF_EHC_WALL_FRAC", 0.25, rem),
+                },
             )
         })
     } else {
@@ -2132,10 +2604,35 @@ fn ehc(
     let total_cap = (200 * task.n_ops).max(30_000).min(max_eval);
     let mut current = init;
     let mut plan: Vec<usize> = Vec::new();
+    // THE PROGRESS-CONDITIONAL SLICE (0.29 Lane W). The slice above is a
+    // fixed share of the wall, and on blocks(30) it is the whole defect: EHC
+    // needs 0.19 s and is handed 0.12 s of a 0.5 s wall, so a task that
+    // solves in a fifth of a second unbudgeted FAILS with a budget declared.
+    // What separates it from the laddertax shape (EHC eats 2x the wall and
+    // finds nothing) is arrival: blocks improves its h every few
+    // milliseconds, laddertax never. So the slice is charged against the
+    // last IMPROVEMENT, not against entry -- a run that keeps arriving keeps
+    // its slice -- under a hard ceiling of `FF_EHC_WALL_MAX_FRAC` (0.6) of
+    // the wall it entered with, so a run that arrives slowly and forever
+    // still hands down. `FF_NO_EHC_EXTEND=1` restores the fixed slice.
+    let extend = std::env::var("FF_NO_EHC_EXTEND").is_err();
+    let ceiling = slice.as_ref().and_then(|(t0, s)| {
+        // The slice's EFFECTIVE fraction of the wall it entered with (a
+        // table share is seconds, not a fraction) prices the ceiling.
+        let frac = wall_remaining_secs()
+            .filter(|rem| *rem > 0.0)
+            .map(|rem| s / rem)
+            .unwrap_or_else(|| {
+                wall_frac.unwrap_or_else(|| wall_frac_env("FF_EHC_WALL_FRAC", 0.25))
+            });
+        let max_frac = wall_frac_env("FF_EHC_WALL_MAX_FRAC", 0.6).max(frac);
+        (extend && frac > 0.0).then(|| (*t0, s * max_frac / frac))
+    });
+    let mut slice = slice;
     // A tripped slice is narrated HERE (bfs_improve just returns None),
     // and only on the hand-down paths — a plan found before the check is
     // a plan, never discarded.
-    let tripped = |evaluated: usize| {
+    let tripped = |slice: &Option<(crate::clock::Clock, f64)>, evaluated: usize| {
         let hit = slice.as_ref().is_some_and(|(t0, s)| t0.elapsed_secs() > *s) || cancelled(cancel);
         if hit && std::env::var("FF_WALL_DEBUG").is_ok() {
             eprintln!(
@@ -2157,6 +2654,11 @@ fn ehc(
             cancel,
         ) {
             Some((ops, next, next_h)) => {
+                // An arrival: the slice restarts from now, inside the ceiling.
+                if let (Some((_, s)), Some(c)) = (slice.as_ref(), ceiling.as_ref()) {
+                    let fresh = (crate::clock::Clock::now(), *s);
+                    slice = sooner_deadline(Some(fresh), Some(*c));
+                }
                 plan.extend(ops);
                 current = next;
                 cur_h = next_h;
@@ -2166,12 +2668,12 @@ fn ehc(
                 if evaluated > total_cap {
                     return None; // taking too long — hand off to best-first
                 }
-                if tripped(evaluated) {
+                if tripped(&slice, evaluated) {
                     return None; // wall slice spent — hand off likewise
                 }
             }
             None => {
-                let _ = tripped(evaluated); // narration only
+                let _ = tripped(&slice, evaluated); // narration only
                 return None; // stuck — let best-first take over
             }
         }

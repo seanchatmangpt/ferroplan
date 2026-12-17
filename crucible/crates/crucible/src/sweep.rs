@@ -102,6 +102,9 @@ pub struct Pack {
     /// The reserve to hold back once the operator is away (0.28).
     pub mem_reserve_idle_bytes: u64,
     pub rss_headroom: f64,
+    /// Hold predecessor-failed solo rows while the operator is at the box
+    /// (`config::Scheduler::hold_failed_by_day`, 0.31 Phase 0.3).
+    pub hold_failed_by_day: bool,
 }
 
 impl Pack {
@@ -121,6 +124,7 @@ impl Pack {
             mem_reserve_bytes: (c.mem_reserve_gb.max(0.0) * (1u64 << 30) as f64) as u64,
             mem_reserve_idle_bytes: (c.mem_reserve_idle_gb.max(0.0) * (1u64 << 30) as f64) as u64,
             rss_headroom: c.rss_headroom.max(1.0),
+            hold_failed_by_day: c.hold_failed_by_day,
         }
     }
 
@@ -136,6 +140,7 @@ impl Pack {
             mem_reserve_bytes: 0,
             mem_reserve_idle_bytes: 0,
             rss_headroom: 1.0,
+            hold_failed_by_day: false,
         }
     }
 }
@@ -197,6 +202,21 @@ struct RunCtx {
     db: Option<RunDb>,
     /// Instances the predecessor solved (`variant/label`).
     prior_solved: std::collections::BTreeSet<String>,
+    /// Instances the predecessor has a row for and did NOT solve: the cells
+    /// a hot timeout may bank on (`referee::Bank::Hot`, 0.30 cut).
+    prior_failed: std::collections::BTreeSet<String>,
+    /// `Pack::hold_failed_by_day`, read by the workers.
+    hold_failed_by_day: bool,
+}
+
+impl RunCtx {
+    /// Is instance `i` a cell the predecessor's promoted raw records as
+    /// unsolved? (The hold's question, 0.31 Phase 0.3.)
+    fn prior_failed_cell(&self, i: usize) -> bool {
+        let (_, variant, inst) = &self.instances[i];
+        self.prior_failed
+            .contains(&format!("{variant}/{}", inst.label))
+    }
 }
 
 struct RunDb {
@@ -324,6 +344,12 @@ impl<'a> SweepRunner<'a> {
                 .filter(|(_, (solved, _))| *solved)
                 .map(|(k, _)| k)
                 .collect(),
+            prior_failed: prior_rows(&self.repo, &self.boards[idx].spec.raw)
+                .into_iter()
+                .filter(|(_, (solved, _))| !*solved)
+                .map(|(k, _)| k)
+                .collect(),
+            hold_failed_by_day: self.pack.hold_failed_by_day,
             db: self.db.as_ref().map(|d| RunDb {
                 writer: d.db.writer().clone(),
                 path: d.db.path().to_path_buf(),
@@ -343,11 +369,14 @@ impl<'a> SweepRunner<'a> {
         let in_use = Mutex::new(0u64);
         let stop = AtomicBool::new(false);
         let crowd = Crowd::new(width);
+        // Said once per batch: that rows are being held, and why.
+        let held_said = AtomicBool::new(false);
         std::thread::scope(|sc| {
             let (tx, rx) = mpsc::channel::<Done>();
             for w in 0..width {
                 let tx = tx.clone();
                 let (ctx, queue, stop, in_use, crowd) = (&ctx, &queue, &stop, &in_use, &crowd);
+                let held_said = &held_said;
                 sc.spawn(move || {
                     let plat = platform::host();
                     let reader = ctx.db.as_ref().and_then(|d| Reader::open(&d.path).ok());
@@ -369,8 +398,42 @@ impl<'a> SweepRunner<'a> {
                             }
                             Gate::Take => {}
                         }
-                        let Some((i, bytes)) = queue.lock().unwrap().pop_front() else {
-                            break;
+                        // THE HOLD (0.31 Phase 0.3): while the operator is at
+                        // the keyboard the throttle may demote a running
+                        // child to the background band, and a demoted
+                        // TIMEOUT is owed (the E-core defect: 13x slower,
+                        // `referee.rs`). A row the predecessor failed is the
+                        // likely timeout, so while demotion is possible it
+                        // waits and the predecessor's solves -- the short
+                        // rows -- take the width. Nothing is lost that a
+                        // demotion would not have lost; what is saved is the
+                        // 4.7 h cut30 re-ran. Off at night, off when nobody
+                        // is here, off under `hold_failed_by_day = false`.
+                        let holding = ctx.hold_failed_by_day && ctx.shared.demote_ok();
+                        let next = {
+                            let mut q = queue.lock().unwrap();
+                            if holding {
+                                match q.iter().position(|(i, _)| !ctx.prior_failed_cell(*i)) {
+                                    Some(p) => q.remove(p),
+                                    None => None,
+                                }
+                            } else {
+                                q.pop_front()
+                            }
+                        };
+                        let Some((i, bytes)) = next else {
+                            let left = queue.lock().unwrap().len();
+                            if left == 0 {
+                                break;
+                            }
+                            if !held_said.swap(true, Ordering::Relaxed) {
+                                crate::say!(
+                                    "   hold: {left} predecessor-failed row(s) wait for the \
+                                     keyboard to go idle (a demoted timeout is owed, not banked)"
+                                );
+                            }
+                            std::thread::sleep(Duration::from_secs(5));
+                            continue;
                         };
                         // The byte budget: wait until this instance fits
                         // beside what is running. An instance larger than
@@ -684,6 +747,7 @@ fn run_one(
                     demoted: Some(m.demoted),
                     suspended_ms: Some(m.suspended.as_millis() as u64),
                     peak_rss: Some(m.peak_rss),
+                    max_rss: m.max_rss,
                     mem_instrument: Some(m.mem_instrument.to_string()),
                     exit_code: m.exit_code,
                     term_signal: m.term_signal,
@@ -730,6 +794,9 @@ fn run_one(
                 prior_solved: ctx
                     .prior_solved
                     .contains(&format!("{variant}/{}", inst.label)),
+                prior_failed: ctx
+                    .prior_failed
+                    .contains(&format!("{variant}/{}", inst.label)),
                 // This run's own row is committed above, so the count
                 // includes it when it ran solo.
                 solo_attempt: if neighbours == 0 {
@@ -740,6 +807,16 @@ fn run_one(
                 } else {
                     0
                 },
+                budget_ms: (m.row.budget.unwrap_or(ctx.cfg.timeout_secs as f64) * 1000.0) as u64,
+                unpriced: m
+                    .row
+                    .notes
+                    .as_ref()
+                    .map(|n| {
+                        let t = n.text();
+                        t.contains("NOT priced") || t.contains("NOT scored")
+                    })
+                    .unwrap_or(false),
             };
             let verdict = referee::judge(&ctx.rule, &facts);
             rec.timing = referee::timing(&facts);
@@ -808,7 +885,6 @@ pub struct Setup<'s> {
     pub engine: SweepEngine,
     pub val: Option<PathBuf>,
     pub quiet_only: bool,
-    pub max_passes: Option<u32>,
     /// The throttle level the watcher publishes, and the channel to the
     /// running child it drives.
     pub shared: Arc<Shared>,
@@ -857,12 +933,9 @@ pub struct SweepRunner<'a> {
     /// same hole forever.
     engine_gone: Option<String>,
     quiet_only: bool,
-    /// Stop after this many passes. `None` is the resident behaviour: a board
-    /// that cannot bank because the box is never quiet is not FAILING, it is
-    /// waiting, and a harness meant to live in a pane for three days should go
-    /// on waiting. A bounded run is for a smoke test, or for "make one pass
-    /// tonight and show me".
-    max_passes: Option<u32>,
+    /// The pass being run, for the log. The pass CAP is `LoopConfig::max_passes`
+    /// (0.29: it moved into the loop, which checks it at the top of every pass
+    /// -- a runner-side check in `wait` saw only stalled passes).
     passes: u32,
     db: Option<DbCtx>,
 }
@@ -957,7 +1030,6 @@ impl<'a> SweepRunner<'a> {
             engine,
             val,
             quiet_only,
-            max_passes,
             shared,
             rule,
             admit_below_full,
@@ -1043,6 +1115,13 @@ impl<'a> SweepRunner<'a> {
                     continue;
                 }
             }
+            // `--env K=V` (0.31 Phase 0.5): the subset's env rides on the
+            // board's own, and since env is part of the board's identity the
+            // rows land on a board row of their own (`board_key_for_sweep`).
+            let mut spec = b.clone();
+            spec.env
+                .extend(select.env.iter().map(|(k, v)| (k.clone(), v.clone())));
+            let b = &spec;
             let cfg = board_cfg(manifest, b);
             boards.push(Board {
                 spec: b.clone(),
@@ -1114,7 +1193,6 @@ impl<'a> SweepRunner<'a> {
             stop: false,
             engine_gone: None,
             quiet_only,
-            max_passes,
             passes: 0,
             db,
         };
@@ -1476,12 +1554,6 @@ impl Runner for SweepRunner<'_> {
         if self.stop {
             return Next::Stop;
         }
-        if let Some(max) = self.max_passes {
-            if self.passes >= max {
-                crate::say!("   (--max-passes {max} reached)");
-                return Next::Stop;
-            }
-        }
         let until = Instant::now() + backoff.min(Duration::from_secs(60));
         while Instant::now() < until {
             if exec::interrupted() {
@@ -1534,6 +1606,9 @@ impl Runner for SweepRunner<'_> {
             } => crate::say!(
                 "!! stalled after {consecutive} passes; backing off {backoff:?}, {remaining} owed"
             ),
+            Event::Capped { max, remaining } => {
+                crate::say!("   (--max-passes {max} reached; {remaining} still owed)")
+            }
             Event::Finished { passes, banked } => {
                 crate::say!("SWEEP COMPLETE -- {banked} banked in {passes} pass(es)")
             }
@@ -1624,6 +1699,28 @@ pub struct Shared {
     canary: Mutex<Option<(f64, Instant)>>,
     /// The width policy's answer right now (`policy_width`).
     width: std::sync::atomic::AtomicUsize,
+}
+
+/// Has the sweep gone quiet for no reason it can name? (0.29 Phase 0.4.)
+///
+/// Between two children a sweep is idle for seconds; SUSPENDED it is idle on
+/// purpose; held it is idle for a canary's two seconds. Idle for `threshold`
+/// with none of those true is the 09-21 shape -- a worker parked by the width
+/// policy holding the batch's channel open, three hours at 0 % CPU with
+/// nothing in the log but width changes -- and the log should say so, once
+/// per threshold, instead of leaving it to whoever next looks at a process
+/// list.
+/// How long a sweep may sit with no child and no reason before the log says so.
+const STALL_AFTER: Duration = Duration::from_secs(10 * 60);
+
+pub(crate) fn stalled(
+    idle: Duration,
+    level: Level,
+    held: bool,
+    attached: usize,
+    threshold: Duration,
+) -> bool {
+    attached == 0 && !held && level != Level::Suspended && idle >= threshold
 }
 
 /// What a batch worker does at the top of its loop.
@@ -1842,6 +1939,12 @@ fn games_now(plat: &platform::Host) -> monitor::GameState {
 /// window. This is the instrument for what `rho` cannot see: the packing
 /// calibration put four planners on four P-cores, each at rho 0.99, and
 /// they ran 1.73x slower than solo.
+/// How long the sweep waits between box samples while foreign load holds
+/// the canary's calibration off (0.30 Phase 0.3). Spotlight's indexing and
+/// a photo analysis run for minutes, not seconds; a game for hours, and a
+/// sweep that starts under one should say so every half minute, not spin.
+const CALIBRATION_WAIT: Duration = Duration::from_secs(30);
+
 pub struct Canary {
     argv: Vec<String>,
     envs: Vec<(std::ffi::OsString, std::ffi::OsString)>,
@@ -1851,6 +1954,47 @@ pub struct Canary {
     interval: Duration,
     max_factor: f64,
     label: String,
+    /// This box's readings at each width of our own planners (newest last):
+    /// the database's recent window at sweep start, plus every reading taken
+    /// since. The factor for a reading at width w is read against THIS line
+    /// once it holds `baseline_n` readings (`canary_factor`), and against the
+    /// solo baseline until then.
+    at_width: std::collections::BTreeMap<u32, Vec<f64>>,
+}
+
+/// The canary's clock factor for one reading, against the right line.
+///
+/// `solo` is the calibration baseline (no planner of ours attached). `window`
+/// is what this box has read at the SAME width before -- and once it holds
+/// `n` readings its `pct` percentile, never below the solo line, is the line
+/// this reading is held to. The canary pauses our planners for its two
+/// seconds, but a chip that has been running nine of them is throttled
+/// whether they are paused or not: at width 9-10 on an idle box at 00:30 it
+/// read 1.50x the solo line, every packed pass owed every solo row, and the
+/// owed rows were re-run packed into the same reading. Against the width's
+/// own line that reading is 1.0x, and foreign load at width 9 still shows
+/// as a factor over it. The first `n` readings at a new width are held to
+/// the solo line, which owes rows (the 0.28 behaviour) rather than banking
+/// under a line nothing has measured yet.
+pub(crate) fn canary_factor(secs: f64, solo: f64, window: &[f64], n: usize, pct: f64) -> f64 {
+    let mut line = solo;
+    if n > 0 && window.len() >= n {
+        let mut w: Vec<f64> = window.to_vec();
+        w.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let idx = ((w.len() - 1) as f64 * pct.clamp(0.0, 1.0)).round() as usize;
+        line = line.max(w[idx]);
+    }
+    secs / line.max(0.001)
+}
+
+/// The percentile of a width's window that is its line: the same p25 the
+/// solo baseline uses over its recent readings (`Reader::canary_baseline`).
+pub(crate) const WIDTH_LINE_PCT: f64 = 0.25;
+
+/// The hash a pinned canary binary is labelled by: the raw blake3's first
+/// twelve hex digits, exactly `Engine::short_hash` of the same file.
+pub(crate) fn pin_hash(bytes: &[u8]) -> String {
+    blake3::hash(bytes).to_hex().chars().take(12).collect()
 }
 
 impl Canary {
@@ -1866,6 +2010,38 @@ impl Canary {
         engine_hash: &str,
         r: &crate::config::Referee,
     ) -> Option<Canary> {
+        // THE PIN (0.31 Phase 0.2): a fixed binary keeps the box's line across
+        // engines -- the label carries ITS hash, so a replaced pin
+        // re-baselines and nothing else does. ONE SCHEME (0.32 Phase 0.3):
+        // the same raw blake3 an engine row and an unpinned label carry
+        // (`Engine::short_hash`), so a binary that already ran the canary as
+        // the engine finds that history the moment it is pinned. 0.31 keyed
+        // the pin by the Mach-O content hash and a pin never found its own
+        // rows (cut31 sat 11.5 h at the calibration gate).
+        let (program, hash) = match r.canary_engine.as_deref() {
+            Some(p) if p.is_file() => match std::fs::read(p) {
+                Ok(bytes) => {
+                    let h = pin_hash(&bytes);
+                    crate::say!("canary  pinned to {} [{h}]", p.display());
+                    (p.to_path_buf(), h)
+                }
+                Err(e) => {
+                    crate::say!(
+                        "canary  pinned binary {} unreadable ({e}); the engine runs it",
+                        p.display()
+                    );
+                    (engine.to_path_buf(), engine_hash.to_string())
+                }
+            },
+            Some(p) => {
+                crate::say!(
+                    "canary  pinned binary {} is missing; the engine runs it",
+                    p.display()
+                );
+                (engine.to_path_buf(), engine_hash.to_string())
+            }
+            None => (engine.to_path_buf(), engine_hash.to_string()),
+        };
         let corpus_dir = std::env::var_os("FERROPLAN_IPC_CORPUS")
             .map(PathBuf::from)
             .unwrap_or_else(|| repo.join("benchmarks/.ipc-corpus"));
@@ -1900,12 +2076,17 @@ impl Canary {
         Some(Canary {
             argv: crucible_core::sweep::argv(&cfg, &domain, &problem),
             envs: crucible_core::exec::env::build(30, 2.0, &Default::default()),
-            program: engine.to_path_buf(),
+            program,
             baseline: None,
             baseline_n: r.canary_baseline_n.max(1),
             interval: Duration::from_secs(r.canary_interval_secs.max(60)),
             max_factor: r.canary_max_factor,
-            label: format!("{}/{}@{engine_hash}", r.canary_variant, r.canary_instance),
+            // `+r2`: the reading's resolution is part of what a baseline
+            // means. Through 0.31 a child's exit was noticed on a 250 ms
+            // tick, so this ~0.3 s canary read 0.51 / 0.76 / 1.01 and any drift
+            // across a tick edge read as 1.5x (0.32 Phase 0.7); those rows keep the bare label and are never mixed in.
+            label: format!("{}/{}@{hash}+r2", r.canary_variant, r.canary_instance),
+            at_width: Default::default(),
         })
     }
 
@@ -1948,6 +2129,16 @@ impl Canary {
     /// clean. The fastest-of-five is the opposite failure -- a sweep that
     /// starts on a slow morning is lenient all day. A percentile of the
     /// recent window is what the box actually does.
+    /// Take the database's clean history as the baseline, with no fresh runs:
+    /// the path for a box that is not quiet NOW but has calibrated cleanly
+    /// before (the readings `Reader::canary_baseline` returns already leave
+    /// out the foreign-stamped ones).
+    pub fn adopt(&mut self, prior: f64) -> Duration {
+        let b = Duration::from_secs_f64(prior);
+        self.baseline = Some(b);
+        b
+    }
+
     pub fn calibrate(
         &mut self,
         prior: Option<f64>,
@@ -1975,13 +2166,31 @@ impl Canary {
         self.baseline
     }
 
-    /// One reading: `(secs, secs / baseline)`. The baseline does not move
-    /// within a run -- a faster reading is information about the box, not
-    /// a new line to hold every later row to.
-    pub fn read(&mut self, on_spawn: Option<&dyn Fn(Pid, f64)>) -> Option<(f64, f64)> {
-        let base = self.baseline?;
+    /// Seed a width's window from the database's recent readings at that
+    /// width (newest first, as the reader returns them), so the line is on
+    /// from the first reading of a sweep rather than `baseline_n` readings
+    /// in.
+    pub fn seed_width(&mut self, width: u32, newest_first: Vec<f64>) {
+        let w = self.at_width.entry(width).or_default();
+        w.extend(newest_first.into_iter().rev());
+    }
+
+    /// One reading beside `width` of our own planners: `(secs, factor)`,
+    /// the factor read against the width's own line where this box has one
+    /// (`canary_factor`) and the solo baseline otherwise. The reading joins
+    /// the width's window AFTER its factor is taken, so a slow reading can
+    /// never raise the line it is judged by.
+    pub fn read(&mut self, width: u32, on_spawn: Option<&dyn Fn(Pid, f64)>) -> Option<(f64, f64)> {
+        let base = self.baseline?.as_secs_f64();
         let secs = self.run_once(on_spawn)?.as_secs_f64();
-        Some((secs, secs / base.as_secs_f64().max(0.001)))
+        let window = self.at_width.get(&width).map(Vec::as_slice).unwrap_or(&[]);
+        let f = canary_factor(secs, base, window, self.baseline_n as usize, WIDTH_LINE_PCT);
+        let w = self.at_width.entry(width).or_default();
+        w.push(secs);
+        if w.len() > 100 {
+            w.remove(0);
+        }
+        Some((secs, f))
     }
 
     pub fn label(&self) -> &str {
@@ -2020,6 +2229,8 @@ impl Watcher {
                 let mut throttle = Throttle::new(throttle_cfg);
                 let mut next = Instant::now();
                 let mut window: Option<i64> = None;
+                let mut last_busy = Instant::now();
+                let mut stall_said: u32 = 0;
                 let mut next_canary = canary.as_ref().map(|c| Instant::now() + c.interval);
                 while !flag.load(Ordering::Relaxed) {
                     if let (Some(c), Some(t)) = (&mut canary, next_canary) {
@@ -2058,13 +2269,28 @@ impl Watcher {
                                     eprintln!("!! could not register the canary child {pid}: {e}");
                                 }
                             };
-                            let reading = c.read(Some(&reg as &dyn Fn(Pid, f64)));
+                            // The width is what was attached when the read
+                            // began: the line the factor is read against is
+                            // the box's own at that width (v10).
+                            let width = paused as u32;
+                            let reading = c.read(width, Some(&reg as &dyn Fn(Pid, f64)));
                             if pause && shared.level() != Level::Suspended {
                                 shared.send(Ctl::Cont);
                             }
                             shared.hold(false);
                             if let Some((secs, _)) = reading {
-                                writer.canary(now_epoch(), c.label().to_string(), secs, pause);
+                                // Stamped with the foreign load it was read
+                                // beside, so the baseline percentile can
+                                // leave it out (0.30 Phase 0.3).
+                                let beside = sample_box(&plat).competitors_total;
+                                writer.canary(
+                                    now_epoch(),
+                                    c.label().to_string(),
+                                    secs,
+                                    pause,
+                                    width,
+                                    Some(beside),
+                                );
                             }
                             if let Some((_, f)) = reading {
                                 shared.set_canary(f);
@@ -2102,6 +2328,36 @@ impl Watcher {
                         let mut rec = db::SampleRec::of(&s);
                         rec.canary_factor = shared.canary();
                         writer.sample(rec);
+                        // The no-progress warning (0.29 Phase 0.4).
+                        if shared.attached() > 0 || shared.level() == Level::Suspended {
+                            last_busy = Instant::now();
+                            stall_said = 0;
+                        } else if stalled(
+                            last_busy.elapsed(),
+                            shared.level(),
+                            shared.held(),
+                            shared.attached(),
+                            STALL_AFTER * (stall_said + 1),
+                        ) {
+                            stall_said += 1;
+                            let mins = last_busy.elapsed().as_secs() / 60;
+                            crate::say!(
+                                "!! no planner running for {mins} min while the throttle is {} -- \
+                                 the runner may be stuck (a sweep between children is idle for seconds)",
+                                level_str(shared.level())
+                            );
+                            writer.event(db::EventRec {
+                                at: now_epoch(),
+                                level: "warn",
+                                kind: "stall",
+                                run_id: None,
+                                board_id: None,
+                                message: format!(
+                                    "no planner running for {mins} min, throttle {}",
+                                    level_str(shared.level())
+                                ),
+                            });
+                        }
                         // Overnight the game check is skipped: nobody is
                         // playing at 04:00, so it is a source of false
                         // positives rather than of signal.
@@ -2314,6 +2570,14 @@ pub fn run_engine(
 ) -> anyhow::Result<()> {
     let tui = !o.headless && !o.dry_run && std::io::IsTerminal::is_terminal(&std::io::stdout());
     let shared = Shared::new();
+    if !o.dry_run && !o.no_db {
+        crate::out::spawn_heartbeat(
+            cfg.db.dir.join("heartbeat"),
+            repo.to_path_buf(),
+            o.set.to_string(),
+            Duration::from_secs(30),
+        );
+    }
     if !tui {
         return sweep_body(repo, cfg, o, manifest, engine, stage, shared, None);
     }
@@ -2421,12 +2685,60 @@ fn sweep_body(
                         .flatten()
                 });
                 let label = c.label().to_string();
-                let record = |secs: f64| {
-                    if let Some(d) = &dbctx {
-                        d.db.writer().canary(now_epoch(), label.clone(), secs, true);
+                // The baseline is refused beside foreign load (0.30 Phase
+                // 0.3): the 0.29 cycle calibrated under a game, a stray
+                // grounding and Spotlight, each a lenient night. Wait for
+                // the box's own clean line, saying what is loading it, and
+                // stamp the readings with what they were taken beside.
+                let plat = platform::host();
+                // With a clean history in hand, a busy box does not hold the
+                // sweep at the gate: the history IS the clean line (cut30's
+                // resume sat 2.3 h behind Spotify and a Steam helper with ten
+                // clean readings on file). Only a first calibration waits.
+                let foreign = loop {
+                    let s = sample_box(&plat);
+                    let line = cfg
+                        .referee
+                        .standing_load_pcpu
+                        .unwrap_or(crucible_core::monitor::SAMPLE_CLEAN_PCPU);
+                    match monitor::calibration_gate_at(&s, line) {
+                        monitor::CalibrationGate::Take => break Some(s.competitors_total),
+                        monitor::CalibrationGate::Wait { foreign_pcpu, .. } if prior.is_some() => {
+                            crate::say!(
+                                "canary  foreign load {:.0}% now; adopting the clean history \
+                                 instead of waiting",
+                                foreign_pcpu
+                            );
+                            break None;
+                        }
+                        monitor::CalibrationGate::Wait { foreign_pcpu, top } => {
+                            if exec::interrupted() {
+                                anyhow::bail!("interrupted while waiting to calibrate the canary");
+                            }
+                            crate::say!(
+                                "canary  calibration waits: foreign load {:.0}%{} -- a baseline \
+                                 taken beside it would be a lenient night",
+                                foreign_pcpu,
+                                match &top {
+                                    Some((name, pcpu)) => format!(" ({name} {pcpu:.0}%)"),
+                                    None => String::new(),
+                                }
+                            );
+                            std::thread::sleep(CALIBRATION_WAIT);
+                        }
                     }
                 };
-                match c.calibrate(prior, &record, None) {
+                let record = |secs: f64| {
+                    if let Some(d) = &dbctx {
+                        d.db.writer()
+                            .canary(now_epoch(), label.clone(), secs, true, 0, foreign);
+                    }
+                };
+                let calibrated = match (foreign, prior) {
+                    (None, Some(p)) => Some(c.adopt(p)),
+                    _ => c.calibrate(prior, &record, None),
+                };
+                match calibrated {
                     Some(b) => {
                         crate::say!(
                             "canary  {} baseline {:.3} s ({}); read every {} s, slow above {:.2}x",
@@ -2443,6 +2755,30 @@ fn sweep_body(
                             c.max_factor
                         );
                         shared.set_canary(1.0);
+                        // The box's own line at every width it may pack to,
+                        // from the database's recent readings there (v10).
+                        if let Some(d) = &dbctx {
+                            let top = if quiet_only {
+                                1
+                            } else {
+                                Pack::from_config(&cfg.scheduler).width as u32
+                            };
+                            let mut seeded = 0usize;
+                            for w in 1..=top {
+                                if let Ok(v) = d.reader.canary_at_width(c.label(), w, 100) {
+                                    if !v.is_empty() {
+                                        seeded += 1;
+                                        c.seed_width(w, v);
+                                    }
+                                }
+                            }
+                            if seeded > 0 {
+                                crate::say!(
+                                    "canary  the box has its own line at {seeded} width(s); \
+                                     a reading is held to the line at its width"
+                                );
+                            }
+                        }
                         Some(c)
                     }
                     None => {
@@ -2501,7 +2837,6 @@ fn sweep_body(
             },
             val,
             quiet_only,
-            max_passes,
             shared: Arc::clone(&shared),
             rule: referee::Rule {
                 rho_min: cfg.referee.cpu_ratio_min,
@@ -2509,6 +2844,7 @@ fn sweep_body(
                 rho_overhead_ms: cfg.referee.rho_overhead_ms,
                 swap_growth_mb: cfg.referee.swap_growth_mb,
                 canary_max_factor: cfg.referee.canary_max_factor,
+                solved_wall_frac: cfg.referee.solved_wall_frac,
             },
             admit_below_full: cfg.referee.admit_below_full,
             progress: progress.clone(),
@@ -2592,6 +2928,7 @@ fn sweep_body(
         &mut runner,
         &LoopConfig {
             stall_after: cfg.scheduler.stall_attempts,
+            max_passes,
             ..Default::default()
         },
     );
@@ -2673,6 +3010,48 @@ fn minutes_past_midnight() -> u32 {
 #[cfg(test)]
 mod r2_tests {
     use super::*;
+
+    /// The canary at width (0.29 Phase 0.5). A reading of 1.5 s at width 9
+    /// is 1.50x the solo line and 1.00x the box's own width-9 line; against
+    /// no width-9 history it is still 1.50x (the solo line stands in, which
+    /// owes rows rather than banks under a line nothing measured); foreign
+    /// load at width 9 still reads over the width's line; and the width's
+    /// line never drops below the solo one.
+    #[test]
+    fn the_canary_is_read_against_the_line_at_its_width() {
+        let w9 = [1.5, 1.52, 1.49, 1.51, 1.5];
+        assert!((canary_factor(1.5, 1.0, &w9, 5, WIDTH_LINE_PCT) - 1.0).abs() < 1e-6);
+        assert!((canary_factor(1.5, 1.0, &[], 5, WIDTH_LINE_PCT) - 1.5).abs() < 1e-6);
+        assert!((canary_factor(1.5, 1.0, &w9[..4], 5, WIDTH_LINE_PCT) - 1.5).abs() < 1e-6);
+        assert!((canary_factor(3.0, 1.0, &w9, 5, WIDTH_LINE_PCT) - 2.0).abs() < 1e-6);
+        let fast = [0.8, 0.8, 0.8, 0.8, 0.8];
+        assert!((canary_factor(1.0, 1.0, &fast, 5, WIDTH_LINE_PCT) - 1.0).abs() < 1e-6);
+        // The window's p25, not its minimum: one lucky reading is not a line.
+        let lucky = [0.5, 1.5, 1.5, 1.5, 1.5, 1.5, 1.5, 1.5];
+        assert!((canary_factor(1.5, 1.0, &lucky, 5, WIDTH_LINE_PCT) - 1.0).abs() < 1e-6);
+    }
+
+    /// The no-progress warning (0.29 Phase 0.4): idle with no child, not
+    /// suspended, not held, past the threshold -- and only then.
+    #[test]
+    fn a_sweep_idle_for_no_reason_is_a_stall() {
+        let t = Duration::from_secs(600);
+        assert!(stalled(t, Level::Full, false, 0, t));
+        assert!(stalled(t * 3, Level::Polite, false, 0, t));
+        assert!(!stalled(t / 2, Level::Full, false, 0, t), "not yet");
+        assert!(
+            !stalled(t * 3, Level::Suspended, false, 0, t),
+            "suspended is idle on purpose"
+        );
+        assert!(
+            !stalled(t * 3, Level::Full, true, 0, t),
+            "held for the canary"
+        );
+        assert!(
+            !stalled(t * 3, Level::Full, false, 1, t),
+            "a child is running"
+        );
+    }
 
     /// THE cut28 DEADLOCK, as a rule: an empty queue ends a worker even while
     /// the width policy has it parked. The old order (width first) answers
@@ -2857,6 +3236,7 @@ mod r2_tests {
             mem_reserve_bytes: 0,
             mem_reserve_idle_bytes: 0,
             rss_headroom: 1.5,
+            hold_failed_by_day: false,
         };
         assert_eq!(
             policy_width(Level::Full, true, Some(3.0), 0.0, &pack),

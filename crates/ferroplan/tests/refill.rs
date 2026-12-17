@@ -29,7 +29,10 @@ fn run_child(scenario: &str) -> (String, String) {
     cmd.args(["--exact", "refill_loop_spends_the_wall", "--nocapture"])
         .env("REFILL_CHILD", scenario)
         .env("FF_SEARCH_NODE_CAP", "3000")
-        .env("FF_WALL_DEBUG", "1");
+        .env("FF_WALL_DEBUG", "1")
+        // This fixture counts the LADDER's refill rounds; the partition rung
+        // (0.30 Lane 6, opt-in) would add its subplans' rounds to the count.
+        .env_remove("FF_PARTITION_RUNG");
     match scenario {
         "refill" => {
             cmd.env("FF_TIME_LIMIT", "600");

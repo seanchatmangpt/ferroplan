@@ -654,6 +654,7 @@ pub fn solve(domain_src: &str, problem_src: &str, opts: &Options) -> Result<Solu
     } else {
         opts.threads
     };
+    let _asked = crate::parallel::asked(opts.threads);
 
     // FF_SAT_CLASSICAL (0.24 Phase 2): the classical/puzzle face of the
     // SAT wing on the auto router, as the smoke test it is — band
@@ -833,6 +834,80 @@ fn solve_sat(
     }
 }
 
+/// THE VARIABLE COVER RECEIPT (0.31 Lane C.0, `FF_VARS_DEBUG=1`): what a
+/// multi-valued (SAS+) view of this task would cost, read off the mutex
+/// groups `invariants::synthesize` already finds -- the abstraction
+/// heuristics of Lane C want variables, and this is the only place the
+/// engine could already have them. One stderr line: the groups, how many
+/// facts they cover of the task's, the largest group, and the synthesis
+/// time. Never affects the search; a probe reads it over the opt boards
+/// (`benchmarks/probes-0.31/opt/vars.py`).
+fn vars_debug(domain: &crate::types::Domain, task: &crate::packed::PackedTask) {
+    ground_debug(task);
+    if std::env::var("FF_VARS_DEBUG").is_err() {
+        return;
+    }
+    let t0 = crate::clock::Clock::now();
+    let groups = crate::invariants::synthesize(domain, task);
+    let secs = t0.elapsed_secs();
+    // The cover `vars.rs` would take (so `FF_INV_TRIM` shows here too):
+    // disjoint groups, largest first, every uncovered fact its own binary
+    // variable.
+    let cover = crate::vars::Variables::from_groups(task.n_facts, &groups);
+    let multi: Vec<&Vec<u32>> = cover.vars.iter().filter(|v| v.len() >= 2).collect();
+    let in_groups: usize = multi.iter().map(|v| v.len()).sum();
+    let largest = multi.iter().map(|v| v.len()).max().unwrap_or(0);
+    let singletons = task.n_facts - in_groups;
+    eprintln!(
+        "vars: {} groups, {} disjoint ({} facts of {} covered, largest {}), {} singletons, {} variables, {:.3}s",
+        groups.len(),
+        multi.len(),
+        in_groups,
+        task.n_facts,
+        largest,
+        singletons,
+        multi.len() + singletons,
+        secs
+    );
+    // THE SOUNDNESS FIXTURE (0.32 Lane V.0, `FF_INV_CHECK=1`): every group
+    // at-most-one in every state of a batch of random walks.
+    if std::env::var("FF_INV_CHECK").is_ok() {
+        let (states, bad) = crate::invariants::violations_on_walks(task, &groups, 20, 200);
+        eprintln!(
+            "inv check: {} groups, {} states, {} violations",
+            groups.len(),
+            states,
+            bad
+        );
+    }
+    if std::env::var("FF_VARS_DEBUG").is_ok_and(|v| v == "exit") {
+        std::process::exit(0);
+    }
+}
+
+/// THE GROUNDER'S BYTES-PER-OP RECEIPT (0.31 Phase 0.6, `FF_GROUND_DEBUG=1`):
+/// the grounding class (folding, caldera, organic-synthesis, storage-
+/// complex -- ~50 rows) sits at 5.9 of 6 GB before any search; one line
+/// after grounding with the ops, the facts, the process's resident bytes
+/// and the bytes per op names whether the fat is in the task's own
+/// representation or in what grounding left behind. Never affects the
+/// search.
+fn ground_debug(task: &crate::packed::PackedTask) {
+    if std::env::var("FF_GROUND_DEBUG").is_err() {
+        return;
+    }
+    let rss = crate::mem::resident_bytes();
+    eprintln!(
+        "ground: {} ops, {} facts, {} conditional-effect rows, resident {} bytes, {} bytes/op",
+        task.n_ops,
+        task.n_facts,
+        task.cond.flat.len(),
+        rss.map_or("?".to_string(), |b| b.to_string()),
+        rss.map_or("?".to_string(), |b| (b / task.n_ops.max(1) as u64)
+            .to_string())
+    );
+}
+
 /// `Mode::Optimal` (0.19 Phase 2, LM-cut 0.20): A* + an admissible
 /// heuristic (LM-cut by default, h^max behind `FF_NO_LMCUT=1`) over the
 /// classical grounding, proof-or-nothing — see [`crate::optimal`].
@@ -866,7 +941,10 @@ fn solve_optimal(
         ));
     }
     let task = match do_ground(domain, problem, threads)? {
-        Grounded::Task(t) => t,
+        Grounded::Task(t) => {
+            vars_debug(domain, &t);
+            t
+        }
         Grounded::Trivial => return Ok(trivial(Mode::Optimal, threads)),
         Grounded::Unsolvable(why) => {
             return Ok(unsolved(
@@ -884,6 +962,279 @@ fn solve_optimal(
         }
     };
     let cf = crate::costs::metric_fluent(problem).and_then(|d| task.fluent_id(&d));
+    let mut pdb_notes: Vec<String> = Vec::new();
+    // THE SYMBOLIC SEARCH (0.32 Lane V.2, `crate::symbolic`), ahead of the
+    // A*: `FF_OPT_SYM=1` (both directions), `fw` or `bw`. In scope --
+    // STRIPS with integer action costs, no compiled constraint -- it
+    // either proves (a plan replayed on the task, or no plan) or stops at
+    // its node budget or the wall, and a stop is a note: the A* below
+    // runs on whatever wall is left. Ahead of the pattern databases too,
+    // so a shared wall is not spent on a build the proof did not need.
+    //
+    // ON BY DEFAULT from 2026-12-10 (the boards whole, read with a tenth
+    // of the wall: 727 of the cover's 1,672 optimal cells for the 626 of
+    // the planner as it shipped, no cost disagreement) -- the lane's
+    // configuration is the default of this route: the symbolic search
+    // from both ends in a tenth of the wall, then the A* under the iPDB
+    // collection, both over the cover with its fixes and its
+    // exactly-one marks. `FF_OPT_LANE_V=0` is the route as it shipped in
+    // 0.31; each switch below still overrides its own part. A compiled
+    // constraint keeps the 0.31 route unless a switch asks otherwise.
+    let lane_v = !constrained && !std::env::var("FF_OPT_LANE_V").is_ok_and(|v| v.trim() == "0");
+    let lane_var = |key: &str, default: &str| {
+        std::env::var(key)
+            .ok()
+            .or_else(|| lane_v.then(|| default.to_string()))
+            .map(|v| v.trim().to_ascii_lowercase())
+    };
+    // The cover of this route: the fixes and the exactly-one marks are
+    // the lane's unless the environment names them (`FF_INV`,
+    // `FF_INV_<NAME>`, `FF_PDB_EXACT`). Named here, not switched in the
+    // environment: the satisficing consumers of the mutex groups are not
+    // part of what was read.
+    let lane_cover = || {
+        let named = std::env::var("FF_INV").is_ok();
+        let all = lane_v && !named;
+        let opts = if all {
+            crate::invariants::InvOpts::all()
+        } else {
+            crate::invariants::InvOpts::from_env()
+        };
+        let groups = crate::invariants::synthesize_with(domain, &task, opts);
+        let trim = all || crate::invariants::inv_flag("TRIM");
+        let mut vars = crate::vars::Variables::from_groups_with(task.n_facts, &groups, trim);
+        let exact = match std::env::var("FF_PDB_EXACT") {
+            Ok(v) => v != "0",
+            Err(_) => lane_v,
+        };
+        if exact {
+            vars.mark_exact(&task);
+        }
+        (groups, vars)
+    };
+    let sym_mode = lane_var("FF_OPT_SYM", "1").filter(|v| v == "1" || v == "fw" || v == "bw");
+    if let (Some(mode), false) = (sym_mode, constrained) {
+        let t0 = crate::clock::Clock::now();
+        let (sym_groups, vars) = lane_cover();
+        match crate::optimal::op_costs(&task, cf) {
+            Err(why) => pdb_notes.push(format!("symbolic: not run ({why})")),
+            Ok(costs) => {
+                // A node is 12 bytes, its table slot 4 to 8, its cache
+                // line 16 at a quarter of the table: 48 keeps it honest.
+                let cfg = crate::symbolic::Config {
+                    max_nodes: std::env::var("FF_OPT_SYM_NODES")
+                        .ok()
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(crate::search::retained_bytes_budget() / 48)
+                        .min(u32::MAX as usize / 2),
+                    direction: match mode.as_str() {
+                        "fw" => crate::symbolic::Direction::Forward,
+                        "bw" => crate::symbolic::Direction::Backward,
+                        _ => crate::symbolic::Direction::Both,
+                    },
+                    relation_cap: 100_000,
+                    // `FF_OPT_SYM_ORDER=0`: the variables as the layer
+                    // lists them, for the A/B of the ordering pass.
+                    reorder: std::env::var("FF_OPT_SYM_ORDER").map_or(true, |v| v.trim() != "0"),
+                    // `FF_OPT_SYM_MERGE=0`: relations of one written-variable
+                    // set only, for the A/B of the merging.
+                    merge: std::env::var("FF_OPT_SYM_MERGE").map_or(true, |v| v.trim() != "0"),
+                    // `FF_OPT_SYM_MUTEX=0`: no mutex group conjoined on
+                    // the backward side.
+                    mutex_groups: if std::env::var("FF_OPT_SYM_MUTEX")
+                        .is_ok_and(|v| v.trim() == "0")
+                    {
+                        Vec::new()
+                    } else {
+                        sym_groups
+                    },
+                    out_of_time: {
+                        // `FF_OPT_SYM_SHARE=<0..1>`: the share of the wall
+                        // left that the symbolic search may take before
+                        // it hands over to the A* (a tenth, as read; 1
+                        // is the whole of it). A run with no wall has no
+                        // share to take: there the search stops after
+                        // `FF_OPT_SYM_SECS` seconds (60; not read -- the
+                        // boards all run under a wall), so the A* is
+                        // not kept waiting on a search that is not
+                        // closing.
+                        let share = std::env::var("FF_OPT_SYM_SHARE")
+                            .ok()
+                            .and_then(|v| v.trim().parse::<f64>().ok())
+                            .filter(|s| *s > 0.0 && *s <= 1.0)
+                            .unwrap_or(0.1);
+                        let floor = crate::search::wall_remaining_secs()
+                            .map_or(0.5, |r| (r * (1.0 - share)).max(0.5));
+                        let own = std::env::var("FF_OPT_SYM_SECS")
+                            .ok()
+                            .and_then(|v| v.trim().parse::<f64>().ok())
+                            .filter(|s| *s > 0.0)
+                            .unwrap_or(60.0);
+                        let started = crate::clock::Clock::now();
+                        std::rc::Rc::new(move || match crate::search::wall_remaining_secs() {
+                            Some(r) => r <= floor,
+                            None => started.elapsed_secs() >= own,
+                        })
+                    },
+                };
+                let o = crate::symbolic::solve(&task, &vars, cf, &costs, &cfg);
+                let receipt = format!(
+                    "{} bits, {} relation(s), {} image(s), layers {}+{}, {} step(s) undone, peak {} nodes, order {:.3}s, {:.3}s",
+                    o.bits,
+                    o.relations,
+                    o.images,
+                    o.layers.0,
+                    o.layers.1,
+                    o.undone,
+                    o.peak_nodes,
+                    o.order_secs,
+                    t0.elapsed_secs()
+                );
+                let stats = Statistics {
+                    grounded_facts: task.fact_names.len(),
+                    grounded_actions: task.n_ops,
+                    evaluated_states: o.images,
+                    threads,
+                };
+                match (o.proven, o.ops) {
+                    (true, Some(ops)) => {
+                        let ops: Vec<usize> = ops.iter().map(|&o| o as usize).collect();
+                        let steps = steps_of(&task, &ops, None);
+                        pdb_notes.push(format!(
+                            "PROVEN OPTIMAL: cost {} certified by symbolic search ({receipt})",
+                            o.cost
+                        ));
+                        return Ok(Solution {
+                            solved: true,
+                            mode: Mode::Optimal,
+                            plan: Some(Plan {
+                                length: steps.len(),
+                                steps,
+                                metric: cf.map(|_| o.cost),
+                                makespan: None,
+                            }),
+                            statistics: stats,
+                            notes: pdb_notes,
+                        });
+                    }
+                    (true, None) => {
+                        pdb_notes.push(format!(
+                            "PROVEN UNSOLVABLE: the symbolic search exhausted a side ({receipt})"
+                        ));
+                        return Ok(unsolved(Mode::Optimal, stats, pdb_notes));
+                    }
+                    _ => pdb_notes.push(format!(
+                        "symbolic: stopped ({}; {receipt})",
+                        o.stopped.unwrap_or_default()
+                    )),
+                }
+            }
+        }
+    }
+    // THE PATTERN DATABASES (0.31 Lane C.1, `crate::pdb`). `FF_OPT_PDB=1`:
+    // the goal pattern over the mutex-group variables, under a state cap
+    // (`FF_OPT_PDB_CAP`, 2^20). `FF_OPT_PDB=ipdb`: the iPDB collection
+    // under saturated cost partitioning, diversified orders max()ed
+    // (`FF_OPT_PDB_CAP` the per-pattern cap there, 2^16;
+    // `FF_OPT_PDB_TOTAL` the collection's, 2^22). Either is built once
+    // here under a quarter of the remaining wall and installed for every
+    // engine of the ladder below. A refusal is a note and nothing else --
+    // the A* runs on LM-cut as before. The iPDB collection is the default
+    // with the lane (above); `FF_OPT_PDB=0` is LM-cut alone. With no wall
+    // the build has 15 s, what it had under the boards' 60.
+    let pdb_mode = lane_var("FF_OPT_PDB", "ipdb").filter(|v| v == "1" || v == "ipdb");
+    let _pdb_guard = if let Some(mode) = pdb_mode {
+        let env_usize = |k: &str| {
+            std::env::var(k)
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .filter(|c| *c >= 2)
+        };
+        let cap =
+            env_usize("FF_OPT_PDB_CAP").unwrap_or(if mode == "ipdb" { 1 << 16 } else { 1 << 20 });
+        let vars = std::sync::Arc::new(lane_cover().1);
+        let limits = crate::pdb::Limits {
+            max_states: cap,
+            max_edges: cap.saturating_mul(32),
+            deadline: Some((
+                crate::clock::Clock::now(),
+                crate::search::wall_remaining_secs().map_or(15.0, |rem| 0.25 * rem),
+            )),
+        };
+        let costs = crate::optimal::op_costs(&task, cf).map_err(|e| format!("costs: {e}"));
+        let built: Result<(crate::pdb::Collection, String), String> = if mode == "ipdb" {
+            let cfg = crate::pdb::IpdbConfig {
+                pattern_cap: cap,
+                collection_cap: env_usize("FF_OPT_PDB_TOTAL").unwrap_or(1 << 22),
+                ..Default::default()
+            };
+            costs.and_then(|costs| {
+                crate::pdb::ipdb(&task, vars.clone(), &costs, &cfg, &limits).map(|(c, rc)| {
+                    let sizes: Vec<String> = rc
+                        .patterns
+                        .iter()
+                        .map(|p| p.len().to_string())
+                        .collect();
+                    let line = format!(
+                        "pdb: iPDB {} pattern(s) of {} variables ({} multi-valued), sizes [{}], {} step(s), {} candidate(s) built, {} refused, {} of {} SCP order(s) kept, {} abstract states, h(init) {}, built in {:.3}s, stopped: {}",
+                        rc.patterns.len(),
+                        vars.len(),
+                        vars.multi_valued(),
+                        sizes.join(","),
+                        rc.steps,
+                        rc.candidates_built,
+                        rc.candidates_refused,
+                        rc.orders_kept,
+                        rc.orders_tried,
+                        c.n_states(),
+                        rc.h_init,
+                        rc.secs,
+                        rc.stop
+                    );
+                    (c, line)
+                })
+            })
+        } else {
+            let pattern = crate::pdb::Pdb::goal_pattern(&vars, &task, cap);
+            costs
+                .and_then(|costs| {
+                    crate::pdb::Pdb::build(&task, vars.clone(), pattern, &costs, &limits)
+                })
+                .map(|p| {
+                    let line = format!(
+                        "pdb: {} of {} variables in the pattern ({} multi-valued), {} abstract states, {} edges, built in {:.3}s",
+                        p.pattern.len(),
+                        vars.len(),
+                        vars.multi_valued(),
+                        p.n_states,
+                        p.n_edges,
+                        p.build_secs
+                    );
+                    (
+                        crate::pdb::Collection::single(std::sync::Arc::new(p)),
+                        line,
+                    )
+                })
+        };
+        match built {
+            Ok((c, line)) => {
+                pdb_notes.push(line);
+                if std::env::var("FF_WALL_DEBUG").is_ok() {
+                    eprintln!("wall: {}", pdb_notes.last().unwrap());
+                }
+                Some(crate::pdb::install_collection(Some(std::sync::Arc::new(c))))
+            }
+            Err(why) => {
+                pdb_notes.push(format!("pdb: not built ({why})"));
+                if std::env::var("FF_WALL_DEBUG").is_ok() {
+                    eprintln!("wall: {}", pdb_notes.last().unwrap());
+                }
+                None
+            }
+        }
+    } else {
+        None
+    };
     // The optimal ladder's OWN byte model (0.22 Phase 2 lever 2): its
     // best_g memo retains a full StateKey per stored node, which the
     // satisficing model never counted — see `opt_per_node_model_bytes`.
@@ -907,6 +1258,27 @@ fn solve_optimal(
     } else {
         crate::orbits::detect_classical_iso(domain, problem, &task)
     };
+    // The orbit RECEIPT (0.31 C.s): what symmetry the optimal search
+    // actually dedups under, in the notes where a sweep can count it —
+    // detection narrated only under `FF_ORBIT_DEBUG` before, so the
+    // unsolved opt cells' orbit count was unknowable from the rows.
+    pdb_notes.push(match &orbit {
+        None => "orbits: none (no usable object symmetry)".to_string(),
+        Some(om) => {
+            let sizes: Vec<usize> = om.orbits.iter().map(|o| o.facts.len()).collect();
+            let log10_group: f64 = sizes
+                .iter()
+                .map(|&k| (2..=k).map(|i| (i as f64).log10()).sum::<f64>())
+                .sum();
+            format!(
+                "orbits: {} orbit(s), members {:?}, group ~10^{:.1}{}",
+                sizes.len(),
+                sizes,
+                log10_group,
+                if om.iso.is_some() { ", goal-iso" } else { "" }
+            )
+        }
+    });
     let o = crate::optimal::solve(&task, cf, max_nodes, orbit.as_ref());
     let stats = Statistics {
         grounded_facts: task.fact_names.len(),
@@ -914,53 +1286,60 @@ fn solve_optimal(
         evaluated_states: o.evaluated,
         threads,
     };
-    if let Some(why) = o.reject {
-        return Ok(unsolved(Mode::Optimal, stats, vec![why]));
-    }
-    match (o.ops, o.proven) {
-        (Some(ops), true) => {
-            let steps = steps_of(&task, &ops, None);
-            Ok(Solution {
-                solved: true,
-                mode: Mode::Optimal,
-                plan: Some(Plan {
-                    length: steps.len(),
-                    steps,
-                    metric: cf.map(|_| o.cost),
-                    makespan: None,
-                }),
-                statistics: stats,
-                notes: vec![format!(
-                    "PROVEN OPTIMAL: cost {} certified by A* + admissible {} ({} expansions)",
-                    o.cost, o.heuristic, o.expanded
+    let mut sol = if let Some(why) = o.reject {
+        unsolved(Mode::Optimal, stats, vec![why])
+    } else {
+        match (o.ops, o.proven) {
+            (Some(ops), true) => {
+                let steps = steps_of(&task, &ops, None);
+                Solution {
+                    solved: true,
+                    mode: Mode::Optimal,
+                    plan: Some(Plan {
+                        length: steps.len(),
+                        steps,
+                        metric: cf.map(|_| o.cost),
+                        makespan: None,
+                    }),
+                    statistics: stats,
+                    notes: vec![format!(
+                        "PROVEN OPTIMAL: cost {} certified by A* + admissible {} ({} expansions)",
+                        o.cost, o.heuristic, o.expanded
+                    )],
+                }
+            }
+            (None, true) => unsolved(
+                Mode::Optimal,
+                stats,
+                vec!["PROVEN UNSOLVABLE: A* exhausted the reachable space".into()],
+            ),
+            // Name the budget that actually stopped the last pass. Until 0.28
+            // a clock trip wore the node-cap note, and the 0.27 cut's 937
+            // "node cap reached" rows were mostly the 60 s wall.
+            _ if o.clock_tripped => unsolved(
+                Mode::Optimal,
+                stats,
+                vec![format!(
+                    "inconclusive: wall reached after {} expansions — no certificate, no plan reported",
+                    o.expanded
                 )],
-            })
+            ),
+            _ => unsolved(
+                Mode::Optimal,
+                stats,
+                vec![format!(
+                    "inconclusive: node cap reached after {} expansions — no certificate, no plan reported",
+                    o.expanded
+                )],
+            ),
         }
-        (None, true) => Ok(unsolved(
-            Mode::Optimal,
-            stats,
-            vec!["PROVEN UNSOLVABLE: A* exhausted the reachable space".into()],
-        )),
-        // Name the budget that actually stopped the last pass. Until 0.28
-        // a clock trip wore the node-cap note, and the 0.27 cut's 937
-        // "node cap reached" rows were mostly the 60 s wall.
-        _ if o.clock_tripped => Ok(unsolved(
-            Mode::Optimal,
-            stats,
-            vec![format!(
-                "inconclusive: wall reached after {} expansions — no certificate, no plan reported",
-                o.expanded
-            )],
-        )),
-        _ => Ok(unsolved(
-            Mode::Optimal,
-            stats,
-            vec![format!(
-                "inconclusive: node cap reached after {} expansions — no certificate, no plan reported",
-                o.expanded
-            )],
-        )),
+    };
+    // The database's receipt rides ahead of the verdict (0.31 Lane C.1).
+    if !pdb_notes.is_empty() {
+        pdb_notes.append(&mut sol.notes);
+        sol.notes = pdb_notes;
     }
+    Ok(sol)
 }
 
 /// Decompose a temporal goal into solvable contracts, solve and stitch them, and
@@ -994,6 +1373,7 @@ pub fn decompose(
     } else {
         opts.threads
     };
+    let _asked = crate::parallel::asked(opts.threads);
 
     let mut notes = Vec::new();
     if !crate::temporal::is_temporal(&domain) {
@@ -1139,13 +1519,21 @@ fn solve_temporal(
             // hand-back / instant-exhaust shapes). The runner plumbs this
             // into the raws' notes column, so the standings can classify
             // without a decode next time.
-            let note = match crate::search::wall_remaining_secs() {
+            let mut note = match crate::search::wall_remaining_secs() {
                 Some(rem) if rem > 1.0 => {
                     format!("temporal ladder exhausted its budgets with {rem:.0} s of wall left")
                 }
                 Some(_) => "temporal ladder stopped at the wall".to_string(),
                 None => "temporal ladder exhausted its budgets (no wall armed)".to_string(),
             };
+            // What the wall was spent on (0.29 Lane 3's kill clause): the
+            // node-cap refill rounds, if any ran.
+            let refilled = crate::temporal::refill_scale_reached();
+            if refilled > 1 {
+                note.push_str(&format!(
+                    " after refilling the temporal node cap to x{refilled}"
+                ));
+            }
             Ok(unsolved(
                 Mode::Temporal,
                 Statistics {
@@ -1170,8 +1558,19 @@ fn solve_classic(
     strip_end: bool,
 ) -> Result<Solution, SolveError> {
     let mut notes = extra_notes;
+    // The matrix hatch's grounding receipt (0.31 Phase 0.5): a rung's solo
+    // time on a cell includes the grounding the ladder pays once, so the
+    // allocator subtracts it; reported only under `FF_RUNG_ONLY`, where the
+    // note is a measurement and not noise.
+    let t_ground = crate::clock::Clock::now();
     let task = match do_ground(domain, problem, threads)? {
-        Grounded::Task(t) => t,
+        Grounded::Task(t) => {
+            if std::env::var("FF_RUNG_ONLY").is_ok() {
+                notes.push(format!("ground: {:.3}s", t_ground.elapsed_secs()));
+            }
+            vars_debug(domain, &t);
+            t
+        }
         Grounded::Trivial => return Ok(trivial(mode, threads)),
         Grounded::Unsolvable(why) => {
             notes.push(format!("unsolvable at grounding: {why}"));
@@ -1197,6 +1596,22 @@ fn solve_classic(
         }
     };
 
+    // THE RED-BLACK INSTANCE (0.31 Lane D, `redblack.rs`): built here,
+    // where the domain is in hand for the mutex-group cover, only under
+    // `FF_RB=1` (LAMA's h) or `FF_RUNG_ONLY=rb` (the rung), and installed
+    // on this thread for the ladder below; the guard clears it when the
+    // solve returns. Unset, nothing is built and no note is written.
+    let _rb_guard = if crate::redblack::requested() {
+        let rb = crate::redblack::RedBlack::from_task(domain, &task);
+        let line = rb.note(&task);
+        if std::env::var("FF_WALL_DEBUG").is_ok() {
+            eprintln!("wall: {line}");
+        }
+        notes.push(line);
+        Some(crate::redblack::install(Some(std::sync::Arc::new(rb))))
+    } else {
+        None
+    };
     // The classical orbit consumer (0.22 Phase 6): canonical visited
     // keys for the best-first dedup, the partition passdown, and the
     // B&B cost sweep. Constrained (monitor-compiled) tasks stay
@@ -1207,6 +1622,14 @@ fn solve_classic(
     } else {
         crate::orbits::detect_classical(domain, problem, &task)
     };
+    // The matrix hatch's two ROUTES (0.31 Phase 0.5, `search.rs`
+    // `FF_RUNG_ONLY`): `partition` and `portfolio` are modes, not rungs of
+    // the ladder, so they are mapped here, before the ladder is entered.
+    let mode = match std::env::var("FF_RUNG_ONLY").ok().as_deref().map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("partition") => Mode::Partition,
+        Some(v) if v.eq_ignore_ascii_case("portfolio") => Mode::Portfolio,
+        _ => mode,
+    };
     let (ops, evaluated) = if mode == Mode::Portfolio {
         let o = crate::portfolio::solve(&task, threads, opts.search_cfg());
         if let Some(w) = o.winner {
@@ -1216,16 +1639,107 @@ fn solve_classic(
     } else if mode == Mode::Partition {
         let groups = crate::invariants::synthesize(domain, &task);
         match resolve::solve(&task, threads, opts.search_cfg(), &groups, orbit.as_ref()) {
-            Solved::Plan(ops, _) => (Some(ops), 0),
+            Solved::Plan(ops, _) => {
+                notes.push("partition: solved by partition-and-resolve".into());
+                (Some(ops), 0)
+            }
             Solved::Unsolvable { .. } => (None, 0),
         }
     } else {
+        // THE PARTITION RUNG (0.30 Lane 6). In auto, before the ladder: one
+        // bounded partition-and-resolve attempt under a slice of the wall
+        // that is left (`FF_PARTITION_RUNG_FRAC`, 0.5), the ladder after
+        // it with the rest. Under `--mode partition` at 60 s the route
+        // solved six pathways cells the ladder never reaches on any
+        // budget (i17 at 34 s, i19, i21 and their strips twins at 7-29 s)
+        // and nothing on trucks, pipesworld, rovers or storage; a key on
+        // the task (`lane6/groups.tsv`) does not exist -- every variant
+        // decomposes -- so the attempt is a rung with a slice, as LAMA
+        // is, and the whole classical board is its measure. Only with a
+        // wall armed (the slice must exist), never on a constrained task
+        // (`strip_end`: the monitor-compiled goal is not decomposable).
+        //
+        // MEASURED OUT (docs/roadmap-0.30.md, Lane 6): on the whole
+        // propositional board the rung's half-wall cost the first attempt
+        // on 26 cells the ladder solves late (first-attempt -26 [-39, -15])
+        // against the pathways six it gains -- with the ladder handed its
+        // own wall and the cascade's clock fixed. Opt-in only, under
+        // `FF_PARTITION_RUNG=1`; the default ladder is 0.29.0's.
         let ehc_first = opts.search != Search::BestFirst;
-        let o = search::plan(&task, threads, opts.search_cfg(), ehc_first, orbit.as_ref());
-        if o.ehc_fell_back && o.ops.is_some() {
-            notes.push("EHC found no improving state; used weighted best-first".into());
+        let rung_on =
+            opts.mode == Mode::Auto && !strip_end && std::env::var("FF_PARTITION_RUNG").is_ok();
+        let from_rung = if rung_on {
+            let frac = std::env::var("FF_PARTITION_RUNG_FRAC")
+                .ok()
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .filter(|f| *f > 0.0 && *f < 1.0)
+                .unwrap_or(0.5);
+            // A floor of ten seconds: on a 3 s wall (tests/ladder_wall.rs,
+            // the openstacks shape) the rung's half left the ladder too
+            // little, and a partition attempt does nothing useful in a
+            // second or two anyway. Short walls are the ladder's.
+            match search::wall_remaining_secs() {
+                Some(rem) if rem >= 10.0 => {
+                    let slice = search::tighten_deadline(rem * (1.0 - frac));
+                    if slice.is_some() {
+                        let groups = crate::invariants::synthesize(domain, &task);
+                        let r = resolve::solve(
+                            &task,
+                            threads,
+                            opts.search_cfg(),
+                            &groups,
+                            orbit.as_ref(),
+                        );
+                        drop(slice);
+                        match r {
+                            Solved::Plan(ops, _) => Some(ops),
+                            Solved::Unsolvable { .. } => {
+                                // The ladder after the rung is judged
+                                // against what it is handed, not the
+                                // whole wall (search.rs `LADDER_BASE`).
+                                let left = search::wall_remaining_secs();
+                                if let Some(left) = left {
+                                    search::hand_ladder_wall(left);
+                                }
+                                if std::env::var("FF_WALL_DEBUG").is_ok() {
+                                    eprintln!(
+                                        "wall: partition rung handed down (remaining {left:?})"
+                                    );
+                                }
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(ops) = from_rung {
+            notes.push("partition rung: solved by partition-and-resolve".into());
+            (Some(ops), 0)
+        } else {
+            let o = search::plan(&task, threads, opts.search_cfg(), ehc_first, orbit.as_ref());
+            if o.ehc_fell_back && o.ops.is_some() {
+                notes.push("EHC found no improving state; used weighted best-first".into());
+            }
+            // The rung that produced the plan, as the ladder narrates it
+            // (0.31 Phase 0.5): the matrix reads it from the JSON.
+            if let Some(rung) = search::take_solved_by() {
+                if o.ops.is_some() {
+                    notes.push(format!("rung: solved by {rung}"));
+                }
+            }
+            // The parallel portfolio's line (0.31 Lane A′), solved or not:
+            // a sweep row must say the timing-dependent mode ran.
+            if let Some(line) = crate::parallel::take_note() {
+                notes.push(line);
+            }
+            (o.ops, o.evaluated)
         }
-        (o.ops, o.evaluated)
     };
 
     match ops {
@@ -1377,7 +1891,29 @@ fn solve_pddl3(
     // route that grounds first has nothing to return when the wall arrives
     // mid-grounding.
     let (seed_d, seed_p) = seed_pair.map_or((domain, problem), |(d, p)| (d, p));
-    let seed_plan = pddl3::hard_goal_plan(seed_d, seed_p, threads, opts.search_cfg());
+    let (seed_plan, seed_task) =
+        pddl3::hard_goal_plan_with_task(seed_d, seed_p, threads, opts.search_cfg());
+    // THE POLISH FIRST (0.29 Lane 1): on the seed's own task, before the
+    // compiled grounding; its plan becomes the optimizer's seed, and the seed
+    // task is dropped here so the grounding has the memory to itself.
+    let mut polish_note: Option<String> = None;
+    let seed_plan = match (&seed_plan, &seed_task) {
+        (Some(names), Some(st)) => {
+            match pddl3::polish_first(domain, problem, names, st, threads, opts.search_cfg()) {
+                Some((polished, metric)) => {
+                    polish_note = Some(format!(
+                        "preference polish before the optimizer: {} steps, metric {metric}",
+                        polished.len()
+                    ));
+                    Some(polished)
+                }
+                None => seed_plan,
+            }
+        }
+        _ => seed_plan,
+    };
+    drop(seed_task);
+    let seed_task: Option<pddl3::SeedTask> = None;
     // From here on a plan may be in hand, so everything stops a reserve
     // short of the wall (the Lane S rule): the runner kills AT the wall.
     let _ground_wall = seed_plan
@@ -1486,20 +2022,47 @@ fn solve_pddl3(
     // stops a reserve short of the wall (the Lane S rule): the runner kills
     // AT the wall, and a metric polished until 60.4 s is a row lost.
     let _report_wall = crate::search::reserve_for_report(task.n_ops);
-    match pddl3::metric_optimize_seeded(
-        &task,
-        cf,
-        &forgos,
-        &groups,
-        c.folded_metric,
-        threads,
-        seed.as_deref(),
-    ) {
+    // THE POLISH'S SHARE (0.29 Lane 1): where the polish applies, the
+    // optimizer gets the wall minus `FF_PREF_POLISH_FRAC` of it, so the
+    // improving step is not left the reserve's crumbs. Scoped to the
+    // optimizer call; the polish below runs on what was kept back.
+    // What the compiled task cost to ground (parse included) is the proxy
+    // for what a polish attempt costs; a share that could not hold one is
+    // not taken from the optimizer, and the polish is then not started.
+    let ground_secs = crate::search::wall_elapsed_secs().unwrap_or(0.0);
+    // The share is taken only when the polish can USE it: a plain seed task
+    // to search on and a body its fast path can express (lanes-1004/lane1s:
+    // on storage the share bought nothing and cost the optimizer its plans).
+    let polish_share = (pddl3::polish_applies(domain, problem)
+        && seed_task
+            .as_ref()
+            .is_some_and(|s| pddl3::seed_is_plain(&s.task))
+        && pddl3::polish_fast_expressible(domain, problem))
+    .then(crate::search::wall_remaining_secs)
+    .flatten()
+    .map(|rem| rem * pddl3::polish_frac())
+    .filter(|share| *share >= pddl3::polish_min_share(ground_secs, seed_task.as_ref()));
+    let optimized = {
+        let _opt_wall = polish_share.and_then(crate::search::tighten_deadline);
+        pddl3::metric_optimize_seeded(
+            &task,
+            cf,
+            &forgos,
+            &groups,
+            c.folded_metric,
+            threads,
+            seed.as_deref(),
+        )
+    };
+    match optimized {
         Some(pddl3::SeededResult {
             result: r,
             from_seed,
         }) => {
             let mut notes = Vec::new();
+            if let Some(n) = polish_note.take() {
+                notes.push(n);
+            }
             if from_seed {
                 notes.push(
                     "the optimizer found nothing cheaper inside its budget; this is the \
@@ -1523,14 +2086,53 @@ fn solve_pddl3(
             if !r.proven {
                 notes.push("search bound hit; metric is best-found, not proven optimal".into());
             }
-            let steps = steps_of(&task, &r.ops, Some(&c.synthetic));
+            let mut steps = strip_end_steps(steps_of(&task, &r.ops, Some(&c.synthetic)), strip_end);
+            let mut metric = c.display_metric(r.cost);
+            // THE FIRST IMPROVING STEP (0.29 Lane 1): the optimizer's plan is
+            // a floor; the polish plans one more preference at a time on
+            // top of it, under the same report reserve, and replaces the
+            // plan iff the replay-priced metric fell.
+            let incumbent: Vec<(String, Vec<String>)> = steps
+                .iter()
+                .map(|s| (s.action.clone(), s.args.clone()))
+                .collect();
+            if let Some(p) = pddl3::polish_if_affordable(
+                domain,
+                problem,
+                &incumbent,
+                threads,
+                opts.search_cfg(),
+                ground_secs,
+                seed_task.as_ref(),
+            ) {
+                notes.push(format!(
+                    "preference polish: {} more satisfied ({}), metric {} -> {}",
+                    p.gained.len(),
+                    p.gained.join(", "),
+                    metric,
+                    p.metric
+                ));
+                metric = p.metric;
+                steps = p
+                    .steps
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (action, args))| Step {
+                        index,
+                        action,
+                        args,
+                        time: None,
+                        duration: None,
+                    })
+                    .collect();
+            }
             Ok(Solution {
                 solved: true,
                 mode: Mode::Pddl3,
                 plan: Some(Plan {
                     length: steps.len(),
                     steps,
-                    metric: Some(c.display_metric(r.cost)),
+                    metric: Some(metric),
                     makespan: None,
                 }),
                 statistics: stats(&task, 0, threads),

@@ -1,39 +1,35 @@
-//! Soft law, priced. PDDL3.0 preferences and metric optimization — phase 1.
+//! PDDL3.0 soft-goal preferences + metric optimization (phase 1).
 //!
-//! The compile (Keyder & Geffner, "Soft goals can be compiled away", JAIR
-//! 2009): every `(preference p phi)` in the goal gets a shadow, a 0-ary fact
-//! `collected_p`; a `collect_p` action that pays nothing when phi already
-//! holds; a `forgo_p` action that pays `w_p` on `(total-cost)` when it
-//! doesn't. `collected_p` gets folded into the hard goal, so driving down
-//! `total-cost` is driving down the weighted count of broken promises —
-//! stacked against whatever real action costs were already on the books.
+//! Compilation (Keyder & Geffner, "Soft goals can be compiled away", JAIR 2009):
+//! each `(preference p phi)` in the goal becomes a 0-ary fact `collected_p`, a
+//! `collect_p` action (precond `phi`, effect `collected_p`, cost 0), and a
+//! `forgo_p` action (effect `collected_p` + `(increase (total-cost) w_p)`).
+//! `collected_p` is added to the HARD goal, so minimizing `total-cost` minimizes
+//! the weighted preference violation (plus any existing action costs).
 //!
-//! `w_p` reads off the `(is-violated p)` coefficient in the `:metric`.
-//! A preference the metric never names costs nothing to break — weight 0,
-//! free passage. No metric at all and every broken promise costs the same —
-//! weight 1, straight body count.
+//! `w_p` is the coefficient of `(is-violated p)` in the `:metric`; preferences not
+//! referenced by the metric get weight 0 (free to forgo); with no metric at all,
+//! weight 1 (minimize count of violated preferences).
 //!
-//! The search runs anytime branch-and-bound over `total-cost`, through
-//! `crate::solve_subgoal_bounded` — sound only because the costs never run
-//! backward. In scope: metrics linear in `(is-violated …)`, in
-//! `(total-cost)`, and in any other monotone numeric term (rovers'
-//! `(sum-traverse-cost)`, for one) — `compile()` folds all of it into
-//! `total-cost` so the single-cost search optimizes the whole metric, not a
-//! slice of it. Anything non-monotone, buried under a forall, or torn apart
-//! by division gets flagged and left alone.
+//! Optimization is ANYTIME branch-and-bound over `total-cost` via
+//! `crate::solve_subgoal_bounded` (sound because action costs are monotone).
+//! Scope: metrics linear in `(is-violated …)`, `(total-cost)`, and any other
+//! MONOTONE numeric fluent term (e.g. rovers' `(sum-traverse-cost)`), which
+//! `compile()` folds into `total-cost` so the single-cost B&B optimizes the FULL
+//! metric. Non-monotone / under-forall / divided terms are flagged, not optimized.
 
 use std::collections::{HashMap, HashSet};
 
 use crate::packed::PackedTask;
 use crate::search::{plan, solve_subgoal_bounded, ClosureCost, PrefPhi, SatGuidance, SearchCfg};
 use crate::types::{
-    Action, AssignOp, Domain, Effect, Expr, Formula, MetricDir, Problem, Sym, Term,
+    Action, AssignOp, Domain, Effect, Expr, Formula, MetricDir, NExpr, NumPre, Problem, Sym, Term,
 };
 
 pub const COST: &str = "TOTAL-COST";
 pub const COST_DISP: &str = "(TOTAL-COST)";
 
-/// Is there soft law on this problem, or a metric watching the till?
+/// Does this problem use PDDL3 soft goals or a metric?
 pub fn is_pddl3(problem: &Problem) -> bool {
     problem.metric.is_some() || goal_has_pref(&problem.goal)
 }
@@ -94,10 +90,9 @@ fn expr_has_is_violated(e: &crate::types::Expr) -> bool {
     }
 }
 
-/// True only when the problem is actually carrying preferences — goal
-/// preferences, or a metric watching `is-violated` — not just a plain
-/// numeric `:metric` wearing the same coat. Routes `Mode::Auto`: real
-/// preferences send it into PDDL3 mode, everything else runs classic FF.
+/// True iff the problem has genuine PDDL3 *preferences* (goal preferences or an
+/// `is-violated` metric) — as opposed to a plain numeric `:metric`. Used to route
+/// `Mode::Auto`: preferences -> PDDL3 mode, otherwise classic FF.
 pub fn has_preferences(problem: &Problem) -> bool {
     goal_has_pref(&problem.goal)
         || problem
@@ -106,20 +101,18 @@ pub fn has_preferences(problem: &Problem) -> bool {
             .is_some_and(|(_, e)| expr_has_is_violated(e))
 }
 
-/// The old 0.4.1 door-in-the-face — the blanket refusal for PDDL3
-/// `(:constraints ...)`.
+/// The 0.4.1 blanket rejection message for PDDL3 `(:constraints ...)`.
 ///
-/// Since 0.7 the hard untimed operators get enforced, not turned away —
-/// [`crate::constraints::gate`] compiles them straight into monitor
-/// automata. The blanket refusal doesn't run the show anymore; it only
-/// wakes up behind the `FF_CONSTRAINTS_REJECT=1` hatch, restoring the old
-/// reject-everything posture at every gate. Hands back the refusal message
-/// when trajectory constraints are actually present, `None` when there's
-/// nothing there to turn away.
+/// Since 0.7 the hard untimed operators are ENFORCED (compiled by
+/// [`crate::constraints::gate`] into monitor automata), so this blanket is no
+/// longer the default: it survives only behind the `FF_CONSTRAINTS_REJECT=1`
+/// hatch, which restores the 0.4.1 reject-everything behavior at every gate.
+/// Returns the rejection message when trajectory constraints are present, or
+/// `None` when there are none to reject.
 ///
-/// A different animal from goal `(preference ...)` soft goals, which the
-/// PDDL3 metric path already handles — those live inside the goal formula,
-/// not in `.constraints`, and walk free of this gate entirely.
+/// This is distinct from goal `(preference ...)` SOFT goals (handled by the PDDL3
+/// metric path): those live in the goal formula, not in `.constraints`, and are
+/// unaffected.
 pub(crate) fn unsupported_constraints(domain: &Domain, problem: &Problem) -> Option<String> {
     if domain.constraints.is_empty() && problem.constraints.is_empty() {
         return None;
@@ -209,9 +202,8 @@ fn contains_pref(f: &Formula) -> bool {
     }
 }
 
-/// Cut the soft `(preference name phi)` clauses out of an action's
-/// precondition, clean. Hands back what's left of the hard precondition
-/// and the (name, phi) preference roster that was pulled from it.
+/// Pull soft `(preference name phi)` conjuncts out of an action precondition,
+/// returning the hard precondition and the list of (name, phi) precond prefs.
 fn extract_precond_prefs(f: &Formula, ctr: &mut usize) -> (Formula, Vec<(String, Formula)>) {
     match f {
         Formula::And(v) => {
@@ -238,11 +230,10 @@ fn extract_precond_prefs(f: &Formula, ctr: &mut usize) -> (Formula, Vec<(String,
     }
 }
 
-/// Split the goal down the middle: hard conjuncts on one side, named
-/// preferences on the other. A `(forall (vars) ... preference ...)` spawns
-/// one instance per object binding, every instance carrying the same name
-/// — so `(is-violated name)` reads as a body count across the whole
-/// binding set, exactly what PDDL3 semantics demand.
+/// Split a goal into hard conjuncts and (name, formula) preferences. A
+/// `(forall (vars) ... preference ...)` is expanded into one preference INSTANCE
+/// per object binding, all sharing the preference name (so `(is-violated name)`
+/// counts violated instances — the PDDL3 semantics).
 fn split_goal(
     g: &Formula,
     hard: &mut Vec<Formula>,
@@ -270,12 +261,11 @@ fn split_goal(
     }
 }
 
-/// Tally the metric, term by term: `is-violated p` books to `w[p]`,
-/// `total-cost` books its coefficient, any other 0-ary fluent `(f)` — say,
-/// `(sum-traverse-cost)` — books to `others[f]`, the flat remainder feeds
-/// `konst`. Anything genuinely out of scope — n-ary metric fluents,
-/// division, a product with no constant anchor — trips `other` and gets
-/// flagged, not counted.
+/// Accumulate metric weights: `is-violated p` -> w[p], `total-cost` coeff,
+/// `others[f]` += coeff for any other 0-ary numeric fluent `(f)` (e.g.
+/// `(sum-traverse-cost)`), `konst` += the affine constant term (scaled), and
+/// `other` for genuinely unsupported shapes (n-ary metric fluents, division,
+/// non-constant products).
 #[allow(clippy::too_many_arguments)]
 fn extract(
     e: &Expr,
@@ -319,9 +309,990 @@ fn extract(
     }
 }
 
-/// Predicates no action ever touches — added, deleted, never. Whatever
-/// truth they carry, they carried it at the initial state and they'll
-/// carry it to the end. The static complement of [`modified_functions`].
+/// `Some(constant)` iff the metric is a MINIMISED weighted sum of
+/// `(is-violated p)` terms plus a constant -- the one shape whose value the
+/// replay verifier ([`crate::verify`]) computes whole. It does not see
+/// `total-cost`, `(sum-traverse-cost)` or any other fluent term, and a wrong
+/// metric is worse than none.
+pub fn pure_violation_metric(problem: &Problem) -> Option<f64> {
+    let (dir, e) = problem.metric.as_ref()?;
+    if matches!(dir, MetricDir::Maximize) {
+        return None;
+    }
+    let (mut w, mut tc, mut others, mut konst, mut other) =
+        (HashMap::new(), 0.0, HashMap::new(), 0.0, false);
+    extract(e, 1.0, &mut w, &mut tc, &mut others, &mut konst, &mut other);
+    (!other && tc == 0.0 && others.is_empty()).then_some(konst)
+}
+
+/// Would [`polish`] have anything to do on this pair? Cheap, and asked BEFORE
+/// the optimizer runs so the optimizer can be handed a wall that leaves the
+/// polish its share (`FF_PREF_POLISH_FRAC`): on pathways-preferences-simple
+/// the optimizer ran to the report reserve every time and the polish, called
+/// after it, found half a second and did nothing.
+pub fn polish_applies(domain: &Domain, problem: &Problem) -> bool {
+    std::env::var("FF_NO_PREF_POLISH").is_err()
+        && pure_violation_metric(problem).is_some()
+        && !domain.actions.iter().any(|a| goal_has_pref(&a.precond))
+        && (goal_has_pref(&problem.goal)
+            || crate::constraints::has_soft_constraints(domain, problem))
+}
+
+/// Can the polish's FAST path express at least one goal-preference body of
+/// this pair -- a conjunction of atoms and comparisons, or an `or` of such?
+/// The share of the optimizer's wall is taken only when it can (and the seed
+/// task is plain): on storage-preferences-simple every body is an `exists`,
+/// so each candidate took the per-candidate grounding, gained nothing, and
+/// the optimizer had lost 40 % of the wall that found its better plans
+/// (seven storage cells and trucks i13's optimum, lanes-1004/lane1s).
+pub fn polish_fast_expressible(domain: &Domain, problem: &Problem) -> bool {
+    fn flat(f: &Formula) -> bool {
+        match f {
+            Formula::Atom(..) | Formula::Comp(..) | Formula::True => true,
+            Formula::And(v) => v.iter().all(flat),
+            _ => false,
+        }
+    }
+    fn expressible(f: &Formula) -> bool {
+        match f {
+            Formula::Or(v) => v.iter().any(flat),
+            other => flat(other),
+        }
+    }
+    // MOST of them, not one: storage-simple i17 has 161 violated candidates
+    // of which a handful are flat, and the first polish spent its whole
+    // slice on the slow path for the rest (half1s).
+    let objs = crate::ground::objects_by_type(domain, problem);
+    let prefs = preferences(&problem.goal, &objs);
+    let n = prefs.len();
+    n > 0 && prefs.iter().filter(|(_, phi)| expressible(phi)).count() * 2 >= n
+}
+
+/// THE POLISH FIRST (0.29 Lane 1, the third shape). The share taken from
+/// the optimizer AFTER it ran cost storage its plans and trucks i13 its
+/// optimum, and holding the seed task through the compiled task's 5-6 GB
+/// grounding cost storage i18 its row (`mem-cap`) and i19/i20 their pricing
+/// (lanes-1004/gate1s). So the polish runs on incumbent zero BEFORE the
+/// compiled task is grounded -- on the seed's own plain task, under
+/// `polish_frac` of the wall, zero groundings -- and its plan is the SEED
+/// the optimizer starts from with its whole wall; the seed task is dropped
+/// before the grounding. `None` when nothing applies or nothing was gained;
+/// `Some(names, metric)` is the polished plan in the hard task's display
+/// names and its replay-priced metric.
+pub fn polish_first(
+    domain: &Domain,
+    problem: &Problem,
+    seed_names: &[String],
+    seed: &SeedTask,
+    threads: usize,
+    cfg: SearchCfg,
+) -> Option<(Vec<String>, f64)> {
+    if !polish_applies(domain, problem) || !seed_is_plain(&seed.task) {
+        return None;
+    }
+    if !polish_fast_expressible(domain, problem) {
+        return None;
+    }
+    let incumbent: Vec<(String, Vec<String>)> = seed_names
+        .iter()
+        .map(|n| {
+            let mut it = n.split_whitespace();
+            (
+                it.next().unwrap_or("").to_string(),
+                it.map(str::to_string).collect(),
+            )
+        })
+        .collect();
+    // The slice is the cost: at `polish_frac` (0.4) of the wall before the
+    // compiled grounding, storage's 5-6 GB grounding no longer fit (i16-i20
+    // unpriced) and trucks' optimizer lost its optima (first1s). So the
+    // first polish takes HALF the share (`FF_PREF_POLISH_FIRST_FRAC`, 0.2)
+    // -- its attempts are cheap, zero groundings -- and is skipped outright
+    // where the seed task itself was slow to ground (over a tenth of the
+    // wall left), the sign that the compiled task will be dearer still.
+    let rem = crate::search::wall_remaining_secs();
+    if rem.is_some_and(|r| seed.ground_secs > 0.1 * r) {
+        return None;
+    }
+    // The compiled task's cost, seen coming: where the SEED's grounding
+    // already peaked past a quarter of the declared memory budget -- storage
+    // i16 at 5.45 GB of 6, storage-qualitative i18 at 4.22 (the preference
+    // expansion at grounding; trucks and openstacks sit under 0.1 GB) -- the
+    // compiled grounding is the row's whole wall and the first polish's
+    // slice is what left storage i16-i20 unpriced (latch1s). No budget
+    // declared, no skip.
+    if let (Some(peak), Some(budget)) = (
+        crate::mem::peak_resident_bytes(),
+        crate::mem::declared_budget_bytes(),
+    ) {
+        if peak > budget / 4 {
+            return None;
+        }
+    }
+    let first_frac = crate::search::wall_frac_env("FF_PREF_POLISH_FIRST_FRAC", 0.5 * polish_frac());
+    let _slice = rem
+        .map(|rem| rem * (1.0 - first_frac))
+        .and_then(crate::search::tighten_deadline);
+    // Anytime (0.30 Lane 1b): the pass again from its own improvement
+    // while the share lasts; a further pass is worth twice the seed's
+    // grounding, as one attempt is.
+    let p = polish_rounds(
+        domain,
+        problem,
+        &incumbent,
+        threads,
+        cfg,
+        Some(seed),
+        (2.0 * seed.ground_secs).max(1.0),
+    );
+    // A memory trip inside the polish is the polish's: it latched the scope
+    // (sticky, for a chase's sake) and the compiled grounding that follows
+    // then bailed at entry -- storage i17-i20 came back unpriced for exactly
+    // this (half1s). The slice's scope is closed; start the grounding clean.
+    crate::mem::clear_latch();
+    let p = p?;
+    let names = p
+        .steps
+        .iter()
+        .map(|(h, a)| {
+            if a.is_empty() {
+                h.clone()
+            } else {
+                format!("{h} {}", a.join(" "))
+            }
+        })
+        .collect();
+    Some((names, p.metric))
+}
+
+/// The share of the wall left to the polish when it applies (default 0.4).
+pub fn polish_frac() -> f64 {
+    crate::search::wall_frac_env("FF_PREF_POLISH_FRAC", 0.4)
+}
+
+/// THE ANYTIME POLISH (0.30 Lane 1b): the pass over the held preferences,
+/// run again from the plan it improved while the share has wall left and
+/// the last pass gained something, at most `FF_PREF_POLISH_ROUNDS` (4)
+/// times. One pass tries each held preference once, in order, each under a
+/// slice of what is left; a candidate capped by its slice in the first
+/// pass has a longer slice in the second (fewer candidates share the
+/// rest), and the preferences accepted earlier ride along as held goals.
+/// `floor_secs` is the least wall a further pass is worth starting with
+/// (the caller's: twice the grounding, or `polish_min_share`). Gains
+/// accumulate across rounds; the metric is the last round's.
+pub fn polish_rounds(
+    domain: &Domain,
+    problem: &Problem,
+    incumbent: &[(String, Vec<String>)],
+    threads: usize,
+    cfg: SearchCfg,
+    seed: Option<&SeedTask>,
+    floor_secs: f64,
+) -> Option<Polished> {
+    let max_rounds = std::env::var("FF_PREF_POLISH_ROUNDS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or(4);
+    let dbg = std::env::var("FF_WALL_DEBUG").is_ok() || std::env::var("FF_RES_DEBUG").is_ok();
+    let mut best: Option<Polished> = None;
+    let mut current: Vec<(String, Vec<String>)> = incumbent.to_vec();
+    for round in 0..max_rounds {
+        if round > 0 {
+            if let Some(rem) = crate::search::wall_remaining_secs() {
+                if rem < floor_secs {
+                    if dbg {
+                        eprintln!(
+                            "[polish] round {}: not started, {rem:.2} s left under the {floor_secs:.2} s floor",
+                            round + 1
+                        );
+                    }
+                    break;
+                }
+            }
+        }
+        let Some(p) = polish(domain, problem, &current, threads, cfg, seed) else {
+            // `polish` is monotone: on a plan it has polished it finds
+            // nothing more and says so with `None`.
+            if dbg {
+                eprintln!("[polish] round {}: nothing more gained", round + 1);
+            }
+            break;
+        };
+        if p.gained.is_empty() || best.as_ref().is_some_and(|b| p.metric >= b.metric) {
+            if dbg {
+                eprintln!("[polish] round {}: nothing more gained", round + 1);
+            }
+            break;
+        }
+        if dbg {
+            eprintln!(
+                "[polish] round {}: {} gained, metric {}; {:?} s left",
+                round + 1,
+                p.gained.len(),
+                p.metric,
+                crate::search::wall_remaining_secs()
+            );
+        }
+        current = p.steps.clone();
+        best = Some(match best.take() {
+            Some(mut b) => {
+                b.steps = p.steps;
+                b.metric = p.metric;
+                b.gained.extend(p.gained);
+                b
+            }
+            None => p,
+        });
+    }
+    best
+}
+
+/// What the polish hands back: the plan, its TRUE metric (by replay over the
+/// original pair, constant included), and the preferences it added.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Polished {
+    pub steps: Vec<(String, Vec<String>)>,
+    pub metric: f64,
+    pub gained: Vec<String>,
+}
+
+/// How many STEPS a unit of preference weight is worth in the candidate
+/// search's key: a held preference of weight 1 costs the plan as much as
+/// this many extra actions. Large, so the search breaks a held preference
+/// only when the candidate cannot be had otherwise.
+pub const POLISH_PENALTY_STEPS: f64 = 50.0;
+
+/// The evaluation cap of ONE polish attempt (`FF_PREF_POLISH_EVALS`). A
+/// preference the classical ladder cannot reach in this many evaluations
+/// from a fresh start is not one a local step was going to find.
+pub const POLISH_EVALS: usize = 20_000;
+
+/// [`polish`] only when the wall left can hold an attempt. An attempt grounds
+/// the ORIGINAL task, and `ground_secs` -- what the caller's compiled task
+/// cost to ground, parse included -- is the proxy for that. Under twice it
+/// the polish is not started: on pathways-simple/16 the baseline pricing
+/// alone took 8.5 s of a 15 s window and the attempts had nothing left.
+pub fn polish_if_affordable(
+    domain: &Domain,
+    problem: &Problem,
+    incumbent: &[(String, Vec<String>)],
+    threads: usize,
+    cfg: SearchCfg,
+    ground_secs: f64,
+    seed: Option<&SeedTask>,
+) -> Option<Polished> {
+    let need = polish_min_share(ground_secs, seed);
+    if let Some(rem) = crate::search::wall_remaining_secs() {
+        if rem < need {
+            if std::env::var("FF_WALL_DEBUG").is_ok() || std::env::var("FF_RES_DEBUG").is_ok() {
+                eprintln!(
+                    "[polish] not started: {rem:.2} s left, under the {need:.2} s it needs \
+                     (the task grounded in {ground_secs:.2} s)"
+                );
+            }
+            return None;
+        }
+    }
+    // Anytime (0.30 Lane 1b): the pass again while the wall lasts; a
+    // further pass is worth what the first one needed.
+    polish_rounds(domain, problem, incumbent, threads, cfg, seed, need)
+}
+
+/// The hard-goal seed's grounded task, kept for the polish (0.29 Lane 1):
+/// the route grounds it first for incumbent zero, and when it is a PLAIN
+/// grounding of the pair -- no monitor block, no END action -- it is also
+/// the task the polish searches candidates on and prices them against, so
+/// the polish grounds nothing at all.
+pub struct SeedTask {
+    pub task: PackedTask,
+    /// What grounding it cost, parse included -- the floor of an attempt
+    /// when the task cannot be reused.
+    pub ground_secs: f64,
+}
+
+/// Is this seed task a plain grounding the polish can reuse? A hard
+/// trajectory constraint compiles its goal into a forced END action and
+/// marks the monitored ops; neither survives a goal swap.
+pub fn seed_is_plain(t: &PackedTask) -> bool {
+    !t.monitored.iter().any(|&m| m)
+        && !t
+            .op_display
+            .iter()
+            .any(|d| d.split_whitespace().next() == Some(crate::constraints::END_ACTION))
+}
+
+/// The least wall a polish is worth starting on: one attempt's floor when
+/// the seed task is in hand, twice the compiled task's grounding otherwise
+/// (an attempt then grounds the original task).
+pub fn polish_min_share(ground_secs: f64, seed: Option<&SeedTask>) -> f64 {
+    match seed {
+        Some(s) if seed_is_plain(&s.task) => 1.0,
+        _ => 2.0 * ground_secs,
+    }
+}
+
+/// A goal conjunct the grounder's DNF takes at width one: a literal, a
+/// numeric comparison, an equality, a universal over those, or an `and` of
+/// them. Anything disjunctive multiplies the goal DNF (see [`polish`]).
+fn dnf_flat(f: &Formula) -> bool {
+    match f {
+        Formula::Atom(..) | Formula::Comp(..) | Formula::Eq(..) | Formula::True => true,
+        Formula::Not(a) => matches!(**a, Formula::Atom(..) | Formula::Eq(..) | Formula::Comp(..)),
+        Formula::And(v) => v.iter().all(dnf_flat),
+        Formula::Forall(_, a) => dnf_flat(a),
+        _ => false,
+    }
+}
+
+/// THE PREFERENCE OPTIMIZER'S FIRST IMPROVING STEP (0.29 Lane 1). From an
+/// incumbent that solves the hard goals, take the preferences it violates,
+/// heaviest first, and for each one plan the hard goals AND everything the
+/// incumbent already satisfies AND that preference as one hard goal, with
+/// the classical ladder under a bounded budget; validate and price the
+/// candidate by replay over the ORIGINAL pair, keep it iff the metric fell,
+/// and go on until the wall's reserve. Monotone by construction: the
+/// incumbent is the floor, and a candidate that breaks a satisfied
+/// preference or a hard trajectory constraint prices worse and is dropped.
+///
+/// The shape it exists for: 0.28.0 ended every simple/qualitative solve
+/// "search bound hit; best-found", and on trucks, tpp and pathways what it
+/// had found was mostly the incumbent it started from -- the seed was a
+/// floor and the floor was the ceiling -- while the empty plan on a problem
+/// with no hard goal (76 of 569 solves) is a floor of exactly nothing.
+/// SGPlan5's own architecture is this loop.
+///
+/// What it does NOT touch, and says so by returning `None`: a metric with a
+/// term the replay cannot price (`total-cost`, rovers' numeric term); a
+/// domain with precondition preferences (violated per application -- an
+/// appended plan could add violations the replay does not count); an
+/// incumbent that does not replay. `FF_NO_PREF_POLISH=1` is the hatch.
+/// How many times the polish grounded a task, for the fixture that pins
+/// "one grounding per polish" (0.29 Lane 1): the hard-goal task once, the
+/// verifier's context once, and a per-candidate grounding only on the
+/// fallback path (a body the fast path cannot express as goal facts).
+pub static POLISH_GROUNDINGS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// A candidate body as goal facts over an already-grounded task (0.29 Lane
+/// 1, the one-grounding polish): `Some(true)` with `pos`/`num` filled, `Some
+/// (false)` when an atom of it is unreachable (the grounder dropped it and the
+/// init does not hold it -- no plan can satisfy it), `None` when the shape is
+/// not a flat conjunction the goal can carry (an `or`, an `exists`, a negated
+/// literal), which is the per-candidate grounding's job.
+fn goal_of(
+    task: &PackedTask,
+    init: &HashSet<String>,
+    f: &Formula,
+    pos: &mut Vec<u32>,
+    num: &mut Vec<NumPre>,
+) -> Option<bool> {
+    fn term(t: &Term) -> Option<&str> {
+        match t {
+            Term::Const(c) => Some(c.as_str()),
+            Term::Var(_) => None,
+        }
+    }
+    fn disp(p: &str, args: &[Term]) -> Option<String> {
+        let a: Vec<&str> = args.iter().map(term).collect::<Option<_>>()?;
+        Some(if a.is_empty() {
+            format!("({p})")
+        } else {
+            format!("({p} {})", a.join(" "))
+        })
+    }
+    fn nexpr(task: &PackedTask, e: &Expr) -> Option<NExpr> {
+        Some(match e {
+            Expr::Num(n) => NExpr::Num(*n),
+            Expr::Fluent(f, args) => {
+                let d = disp(f, args)?;
+                match task.fluent_id(&d) {
+                    Some(id) => NExpr::Fluent(id as u32),
+                    None => NExpr::Num(task.static_fluent(&d)?),
+                }
+            }
+            Expr::Add(a, b) => NExpr::Add(Box::new(nexpr(task, a)?), Box::new(nexpr(task, b)?)),
+            Expr::Sub(a, b) => NExpr::Sub(Box::new(nexpr(task, a)?), Box::new(nexpr(task, b)?)),
+            Expr::Mul(a, b) => NExpr::Mul(Box::new(nexpr(task, a)?), Box::new(nexpr(task, b)?)),
+            Expr::Div(a, b) => NExpr::Div(Box::new(nexpr(task, a)?), Box::new(nexpr(task, b)?)),
+            Expr::Neg(a) => NExpr::Neg(Box::new(nexpr(task, a)?)),
+        })
+    }
+    match f {
+        Formula::True => Some(true),
+        Formula::And(v) => {
+            for x in v {
+                if !goal_of(task, init, x, pos, num)? {
+                    return Some(false);
+                }
+            }
+            Some(true)
+        }
+        Formula::Atom(p, args) => {
+            let d = disp(p, args)?;
+            match task.fact_id(&d) {
+                Some(id) => {
+                    let id = id as u32;
+                    if !pos.contains(&id) {
+                        pos.push(id);
+                    }
+                    Some(true)
+                }
+                None => Some(init.contains(&d)),
+            }
+        }
+        Formula::Comp(op, l, r) => {
+            num.push(NumPre {
+                op: *op,
+                lhs: nexpr(task, l)?,
+                rhs: nexpr(task, r)?,
+            });
+            Some(true)
+        }
+        _ => None,
+    }
+}
+
+/// The atoms a held body of the shape `(not atom)` / `(and (not atom) ...)`
+/// keeps FALSE: the candidate search forbids their achievers, so a plan for
+/// one more preference cannot buy it by breaking these (pathways: 22 of 42
+/// preferences are `(not (chosen ...))`, held by the empty plan, and every
+/// candidate that chose a reaction broke several of them and priced worse).
+/// `None` for any other shape (positives are goals, `or`s are guarded by the
+/// pricing).
+fn kept_false_atoms(f: &Formula, out: &mut Vec<String>) -> Option<()> {
+    fn disp(p: &str, args: &[Term]) -> Option<String> {
+        let a: Vec<&str> = args
+            .iter()
+            .map(|t| match t {
+                Term::Const(c) => Some(c.as_str()),
+                Term::Var(_) => None,
+            })
+            .collect::<Option<_>>()?;
+        Some(if a.is_empty() {
+            format!("({p})")
+        } else {
+            format!("({p} {})", a.join(" "))
+        })
+    }
+    match f {
+        Formula::Not(inner) => match &**inner {
+            Formula::Atom(p, args) => {
+                out.push(disp(p, args)?);
+                Some(())
+            }
+            _ => None,
+        },
+        Formula::And(v) => {
+            for x in v {
+                match x {
+                    Formula::Not(_) => kept_false_atoms(x, out)?,
+                    Formula::Atom(..) | Formula::True => {}
+                    _ => return None,
+                }
+            }
+            Some(())
+        }
+        _ => None,
+    }
+}
+
+pub fn polish(
+    domain: &Domain,
+    problem: &Problem,
+    incumbent: &[(String, Vec<String>)],
+    threads: usize,
+    cfg: SearchCfg,
+    seed: Option<&SeedTask>,
+) -> Option<Polished> {
+    let reuse: Option<&PackedTask> = seed.map(|s| &s.task).filter(|t| seed_is_plain(t));
+    let dbg = std::env::var("FF_WALL_DEBUG").is_ok() || std::env::var("FF_RES_DEBUG").is_ok();
+    if !polish_applies(domain, problem) {
+        if dbg {
+            eprintln!("[polish] not applicable (hatch, metric shape, or precondition preferences)");
+        }
+        return None;
+    }
+    let konst = pure_violation_metric(problem)?;
+    if dbg {
+        eprintln!(
+            "[polish] start: {:?} s of wall left",
+            crate::search::wall_remaining_secs()
+        );
+    }
+    let objs = crate::ground::objects_by_type(domain, problem);
+    let mut hard: Vec<Formula> = Vec::new();
+    let mut goal_prefs: Vec<(String, Formula)> = Vec::new();
+    let mut ctr = 0;
+    split_goal(&problem.goal, &mut hard, &mut goal_prefs, &mut ctr, &objs);
+    let dbg = std::env::var("FF_WALL_DEBUG").is_ok() || std::env::var("FF_RES_DEBUG").is_ok();
+    let exp = match crate::constraints::expand(domain, problem) {
+        Ok(e) => e,
+        Err(e) => {
+            if dbg {
+                eprintln!("[polish] no expansion: {e}");
+            }
+            return None;
+        }
+    };
+    let weights = pref_weights(domain, problem);
+    // The appendable body of each soft constraint instance: a conjunction
+    // of `sometime` / `at end` bodies is a state formula a longer plan can
+    // end in. `always`, `at-most-once`, `sometime-before` and the timed
+    // operators constrain the whole trajectory and are not targets -- a
+    // candidate that breaks one prices worse and is dropped.
+    let traj_body = |ms: &[crate::constraints::Traj]| -> Option<Formula> {
+        let mut parts = Vec::new();
+        for m in ms {
+            match m {
+                crate::constraints::Traj::Sometime(f) | crate::constraints::Traj::AtEnd(f) => {
+                    parts.push(f.clone())
+                }
+                _ => return None,
+            }
+        }
+        Some(Formula::And(parts))
+    };
+    // The baseline pricing grounds the original task; how long that took is
+    // the floor of an attempt's slice below (an attempt grounds it again).
+    // ONE grounding for every pricing (0.29 Lane 1): the verifier's context
+    // holds the grounded original pair, and the baseline and every candidate
+    // replay on it.
+    let t_ground = crate::clock::Clock::now();
+    let vctx = match reuse {
+        Some(t) => crate::verify::VerifyCtx::from_task(domain, problem, t.clone()),
+        None => {
+            POLISH_GROUNDINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            crate::verify::VerifyCtx::prepare(domain, problem)
+        }
+    };
+    let vctx = match vctx {
+        Ok(c) => c,
+        Err(e) => {
+            if dbg {
+                eprintln!("[polish] the original pair does not ground for pricing: {e}");
+            }
+            return None;
+        }
+    };
+    let baseline = match vctx.replay(incumbent) {
+        Ok(b) => b,
+        Err(e) => {
+            if dbg {
+                eprintln!("[polish] the incumbent does not price: {e}");
+            }
+            return None;
+        }
+    };
+    let ground_secs = t_ground.elapsed_secs();
+    if !baseline.hard_goal_met || !baseline.constraints_met {
+        if dbg {
+            eprintln!(
+                "[polish] the incumbent is not a floor (hard goal met {}, constraints met {})",
+                baseline.hard_goal_met, baseline.constraints_met
+            );
+        }
+        return None;
+    }
+    // Every preference instance, with its body, weight and whether the
+    // incumbent holds it: goal preferences first (verify's order), then the
+    // soft trajectory instances (expand's order).
+    struct Inst {
+        name: String,
+        body: Option<Formula>,
+        weight: f64,
+        held: bool,
+    }
+    let mut insts: Vec<Inst> = goal_prefs
+        .iter()
+        .zip(baseline.goal_pref_sat.iter())
+        .map(|((name, phi), &held)| Inst {
+            name: name.clone(),
+            body: Some(phi.clone()),
+            weight: weights.get(name).copied().unwrap_or(0.0),
+            held,
+        })
+        .collect();
+    for ((name, members), (_, held)) in exp.soft.iter().zip(baseline.constraint_prefs.iter()) {
+        insts.push(Inst {
+            name: name.clone(),
+            body: traj_body(members),
+            weight: weights.get(name).copied().unwrap_or(0.0),
+            held: *held,
+        });
+    }
+    let mut order: Vec<usize> = (0..insts.len())
+        .filter(|&i| !insts[i].held && insts[i].body.is_some() && insts[i].weight > 0.0)
+        .collect();
+    if order.is_empty() {
+        if dbg {
+            eprintln!("[polish] nothing appendable is violated");
+        }
+        return None;
+    }
+    order.sort_by(|&a, &b| {
+        insts[b]
+            .weight
+            .partial_cmp(&insts[a].weight)
+            .unwrap()
+            .then_with(|| insts[a].name.cmp(&insts[b].name))
+    });
+    // ONE grounding for every search (0.29 Lane 1): the hard-goal task with
+    // the soft constraints mapped away, grounded once; each candidate swaps
+    // the goal facts in (the packed tables sit behind `Arc`, so a clone is
+    // the goal and nothing else) and runs the ladder. A body the fast path
+    // cannot express (an `or`, an `exists`) takes the per-candidate grounding
+    // it always did. On pathways the task grounds in 8 s and every attempt
+    // paid it twice -- once to search, once to price -- which is why the
+    // polish never reached the domain the simple band is lost on.
+    let hard_task: Option<PackedTask> = if let Some(t) = reuse {
+        if dbg {
+            eprintln!(
+                "[polish] the seed's task is reused: {} ops, no grounding (seed grounded in {:.2} s; peak RSS {:.2} GB)",
+                t.n_ops,
+                seed.map_or(0.0, |s| s.ground_secs),
+                crate::mem::peak_resident_bytes().unwrap_or(0) as f64 / 1e9
+            );
+        }
+        Some(t.clone())
+    } else {
+        let mut d2 = domain.clone();
+        let mut p2 = problem.clone();
+        let mut c2 = 0usize;
+        d2.constraints =
+            crate::constraints::map_soft_constraints(&d2.constraints, &mut c2, &mut |_| false);
+        p2.constraints =
+            crate::constraints::map_soft_constraints(&p2.constraints, &mut c2, &mut |_| false);
+        p2.goal = Formula::And(hard.clone());
+        p2.metric = None;
+        match crate::constraints::gate(&d2, &p2) {
+            // A hard trajectory constraint compiles the goal into its END
+            // action: the goal is not a swappable fact set there.
+            Ok(Some(_)) if !d2.constraints.is_empty() || !p2.constraints.is_empty() => None,
+            Ok(_) => {
+                let t_h = crate::clock::Clock::now();
+                let t = crate::ground::ground_task(&d2, &p2, threads);
+                POLISH_GROUNDINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if dbg {
+                    eprintln!(
+                        "[polish] the hard-goal task grounded once: {} ({:.2} s)",
+                        t.as_ref()
+                            .map_or("no task".to_string(), |t| format!("{} ops", t.n_ops)),
+                        t_h.elapsed_secs()
+                    );
+                }
+                t
+            }
+            Err(_) => None,
+        }
+    };
+    let mut best = Polished {
+        steps: incumbent.to_vec(),
+        metric: baseline.metric + konst,
+        gained: Vec::new(),
+    };
+    let evals = std::env::var("FF_PREF_POLISH_EVALS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(POLISH_EVALS);
+    let cfg = SearchCfg {
+        max_eval: evals,
+        ..cfg
+    };
+    let total = order.len();
+    if dbg {
+        eprintln!(
+            "[polish] {total} violated candidate(s), heaviest {} ({:.3})",
+            insts[order[0]].name, insts[order[0]].weight
+        );
+    }
+    let mut attempted = 0usize;
+    for (k, &i) in order.iter().enumerate() {
+        if crate::search::wall_hard_expired() {
+            if dbg {
+                eprintln!("[polish] the wall is hard-expired before candidate {k}");
+            }
+            break;
+        }
+        // One attempt's share of what is left: the remaining wall split over
+        // the remaining candidates, never under a second (grounding the
+        // attempt's task is the floor's reason). The guard reads the wall
+        // BEFORE the slice is cut from it -- read after, a slice cut to
+        // exactly the floor is a few microseconds under it and every
+        // candidate at the floor was skipped (pathways-simple/16, 15 s left,
+        // 20 candidates: "0 of 20 attempted"). Unwalled, the evaluation cap
+        // is the whole budget.
+        // The floor: twice what grounding the original task cost the
+        // baseline pricing, never under a second -- pathways-simple/16
+        // grounds in 8 s, and six 1 s attempts there all died in the
+        // grounder ("0 gained"); one attempt that can ground is worth more.
+        let floor = if hard_task.is_some() {
+            1.0
+        } else {
+            (2.0 * ground_secs).max(1.0)
+        };
+        let rem = crate::search::wall_remaining_secs();
+        if rem.is_some_and(|r| r < floor) {
+            if dbg {
+                eprintln!(
+                    "[polish] {:.2} s left before candidate {k}, under the {floor:.2} s an attempt needs",
+                    rem.unwrap_or(0.0)
+                );
+            }
+            break;
+        }
+        let _slice = rem.and_then(|rem| {
+            let share = (rem / (total - k) as f64).clamp(floor, rem);
+            crate::search::tighten_deadline(rem - share)
+        });
+        attempted += 1;
+        // Skip a candidate a better plan since satisfied.
+        if insts[i].held {
+            continue;
+        }
+        // The held bodies ride along as goals only when the grounder's DNF
+        // takes them at width one; a held `or` / `exists` is guarded by the
+        // pricing below instead (on pathways-simple/16 the twenty held `or`
+        // bodies were 2^20 goal disjuncts, and every attempt expired in the
+        // grounder before it searched).
+        // The fast path: goal facts over the task grounded once.
+        let mut fast: Option<Option<Vec<String>>> = None;
+        if let Some(ht) = &hard_task {
+            let pos = ht.goal_pos.clone();
+            let num = ht.goal_num.clone();
+            let init = vctx.init_atoms();
+            let cand = insts[i].body.as_ref().unwrap();
+            // A disjunctive body (pathways: every preference is an `or` of
+            // ways to make a product) is one goal per disjunct, tried in
+            // order under the attempt's slice; the first that plans wins.
+            // A conjunction is one goal. Anything else falls through.
+            let disjuncts: Option<Vec<&Formula>> = match cand {
+                Formula::Or(v) => Some(v.iter().collect()),
+                _ => Some(vec![cand]),
+            };
+            // What the held `(not ...)` bodies keep false. The candidate's
+            // search forbids their achievers -- except what the candidate's
+            // own relaxed plan needs, since a product that needs a reagent
+            // chosen cannot be made without choosing it; the pricing then
+            // says whether the trade paid. (Forbidding all of them made
+            // every pathways candidate unreachable; forbidding none made
+            // every candidate choose far more than it needed.)
+            // ... priced as op PENALTIES (0.29 Lane 1, the cost-aware
+            // candidate search): an op that makes a kept-false atom true
+            // costs that preference's weight, in best-first's key units
+            // (one step = w_g), so the candidate's plan breaks the fewest
+            // and cheapest held preferences it can; the pricing then says
+            // whether the trade paid. Forbidding them made pathways'
+            // candidates unreachable; ignoring them made every plan choose
+            // far more than it needed.
+            let mut penalty: Vec<i64> = vec![0; ht.n_ops];
+            let mut kept_any = false;
+            for inst in insts.iter().filter(|x| x.held) {
+                if let Some(b) = &inst.body {
+                    let mut atoms = Vec::new();
+                    if kept_false_atoms(b, &mut atoms).is_some() {
+                        let w =
+                            (inst.weight * cfg.w_g as f64 * POLISH_PENALTY_STEPS).round() as i64;
+                        for f in atoms.iter().filter_map(|a| ht.fact_id(a)) {
+                            for oi in ht.achievers(f) {
+                                penalty[oi as usize] = penalty[oi as usize].saturating_add(w);
+                                kept_any = true;
+                            }
+                        }
+                    }
+                }
+            }
+            let penalty: Option<std::sync::Arc<[i64]>> = kept_any.then(|| penalty.into());
+            let mut reachable = false;
+            let mut expressible = false;
+            for d in disjuncts.unwrap_or_default() {
+                let (mut dpos, mut dnum) = (pos.clone(), num.clone());
+                match goal_of(ht, init, d, &mut dpos, &mut dnum) {
+                    Some(true) => {}
+                    Some(false) => {
+                        expressible = true;
+                        continue;
+                    }
+                    None => continue,
+                }
+                expressible = true;
+                reachable = true;
+                for inst in insts.iter().filter(|x| x.held) {
+                    if let Some(b) = &inst.body {
+                        // a held body rides along when it is flat and
+                        // reachable; otherwise the pricing guards it
+                        let (mut p2, mut n2) = (dpos.clone(), dnum.clone());
+                        if goal_of(ht, init, b, &mut p2, &mut n2) == Some(true) {
+                            dpos = p2;
+                            dnum = n2;
+                        }
+                    }
+                }
+                let mut t2 = ht.clone();
+                t2.goal_pos = dpos;
+                t2.goal_num = dnum;
+                // Under a penalty table the search is best-first alone (EHC
+                // reads no costs); without one the ladder runs as it would.
+                let o = match &penalty {
+                    Some(table) => crate::search::with_op_penalty(table.clone(), || {
+                        plan(&t2, threads, cfg, false, None)
+                    }),
+                    None => plan(&t2, threads, cfg, true, None),
+                };
+                if dbg {
+                    eprintln!(
+                        "[polish] {}: {} ({} ops carry a penalty)",
+                        insts[i].name,
+                        if o.ops.is_some() { "a plan" } else { "no plan" },
+                        penalty
+                            .as_ref()
+                            .map_or(0, |t| t.iter().filter(|&&p| p > 0).count())
+                    );
+                }
+                if let Some(ops) = o.ops {
+                    fast = Some(Some(
+                        ops.iter().map(|&oi| t2.op_display[oi].clone()).collect(),
+                    ));
+                    break;
+                }
+                if crate::search::wall_hard_expired() {
+                    break;
+                }
+            }
+            if fast.is_none() {
+                if expressible && !reachable {
+                    if dbg {
+                        eprintln!("[polish] {}: unreachable, skipped", insts[i].name);
+                    }
+                    continue;
+                }
+                if expressible {
+                    // every expressible disjunct was tried and none planned
+                    fast = Some(None);
+                }
+            }
+        }
+        let mut goal = hard.clone();
+        for inst in insts.iter().filter(|x| x.held) {
+            if let Some(b) = &inst.body {
+                if dnf_flat(b) {
+                    goal.push(b.clone());
+                }
+            }
+        }
+        goal.push(insts[i].body.clone().unwrap());
+        let mut d2 = domain.clone();
+        let mut p2 = problem.clone();
+        let mut c2 = 0usize;
+        d2.constraints =
+            crate::constraints::map_soft_constraints(&d2.constraints, &mut c2, &mut |_| false);
+        p2.constraints =
+            crate::constraints::map_soft_constraints(&p2.constraints, &mut c2, &mut |_| false);
+        p2.goal = Formula::And(goal);
+        p2.metric = None;
+        let (d2, p2) = match crate::constraints::gate(&d2, &p2) {
+            Ok(Some(pair)) => pair,
+            Ok(None) => (d2, p2),
+            Err(e) => {
+                if dbg {
+                    eprintln!(
+                        "[polish] {}: the monitor compile refused it: {e}",
+                        insts[i].name
+                    );
+                }
+                continue;
+            }
+        };
+        let names = match fast {
+            Some(Some(names)) => names,
+            Some(None) => {
+                if dbg {
+                    eprintln!("[polish] {}: no plan inside the budget", insts[i].name);
+                }
+                continue;
+            }
+            None => {
+                POLISH_GROUNDINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(names) = hard_goal_plan(&d2, &p2, threads, cfg) else {
+                    if dbg {
+                        eprintln!("[polish] {}: no plan inside the budget", insts[i].name);
+                    }
+                    continue;
+                };
+                names
+            }
+        };
+        let steps: Vec<(String, Vec<String>)> = names
+            .iter()
+            .filter_map(|n| {
+                let mut it = n.split_whitespace();
+                let head = it.next()?.to_string();
+                (head != crate::constraints::END_ACTION)
+                    .then(|| (head, it.map(str::to_string).collect()))
+            })
+            .collect();
+        let v = match vctx.replay(&steps) {
+            Ok(v) => v,
+            Err(e) => {
+                if dbg {
+                    eprintln!(
+                        "[polish] {}: the candidate does not price: {e}",
+                        insts[i].name
+                    );
+                }
+                continue;
+            }
+        };
+        if !v.hard_goal_met || !v.constraints_met || v.metric + konst >= best.metric - 1e-9 {
+            if dbg {
+                eprintln!(
+                    "[polish] {}: candidate prices {:.3} against {:.3}, dropped",
+                    insts[i].name,
+                    v.metric + konst,
+                    best.metric
+                );
+            }
+            continue;
+        }
+        if dbg {
+            eprintln!(
+                "[polish] {}: {:.3} -> {:.3} ({} steps)",
+                insts[i].name,
+                best.metric,
+                v.metric + konst,
+                steps.len()
+            );
+        }
+        best = Polished {
+            steps,
+            metric: v.metric + konst,
+            gained: {
+                let mut g = best.gained;
+                g.push(insts[i].name.clone());
+                g
+            },
+        };
+        // The new plan's own satisfied set is what the next attempt keeps.
+        for (inst, &held) in insts.iter_mut().zip(v.goal_pref_sat.iter()) {
+            inst.held = held;
+        }
+        let n_goal = v.goal_pref_sat.len();
+        for (inst, (_, held)) in insts.iter_mut().skip(n_goal).zip(v.constraint_prefs.iter()) {
+            inst.held = *held;
+        }
+    }
+    if dbg {
+        eprintln!(
+            "[polish] done: {attempted} of {total} attempted, {} gained, metric {:.3}",
+            best.gained.len(),
+            best.metric
+        );
+    }
+    (!best.gained.is_empty()).then_some(best)
+}
+
+/// Predicates never added nor deleted by any action effect — their truth is
+/// fixed by the initial state. The static complement of [`modified_functions`].
 pub(crate) fn static_predicates(domain: &Domain) -> HashSet<String> {
     fn walk(e: &Effect, out: &mut HashSet<String>) {
         match e {
@@ -351,17 +1322,14 @@ pub(crate) fn static_predicates(domain: &Domain) -> HashSet<String> {
         .collect()
 }
 
-/// Run a preference formula past the facts that will never move — decide
-/// what can be decided now, leave the rest standing. Fully-ground atoms on
-/// static predicates get read straight from init membership; ground
-/// `(= a b)` gets read off symbol identity; the connectives fold through.
-/// Anything still carrying uncertainty — numeric comparisons, quantified
-/// variables, dynamic predicates — stays exactly as written; the fold
-/// never claims more than the facts support, so its output is equivalent
-/// in every state the search can actually reach. A phi that folds all the
-/// way to `True` can never be broken — zero contribution to the metric,
-/// forever — which is the license `compile()` needs to drop it before the
-/// Keyder–Geffner expansion even starts.
+/// Partially evaluate a (mostly ground) preference formula against the facts
+/// that can never change: fully-ground atoms of STATIC predicates are decided
+/// by init membership, ground `(= a b)` is decided by symbol equality, and the
+/// connectives fold. Everything else (numeric comparisons, atoms still carrying
+/// quantified variables, dynamic predicates) is left untouched — conservative,
+/// so the result is equivalent in every REACHABLE state. A preference whose phi
+/// folds to `True` can never be violated (metric contribution identically 0),
+/// which is what lets `compile()` drop it before the Keyder–Geffner expansion.
 pub(crate) fn peval_static(
     f: &Formula,
     statics: &HashSet<String>,
@@ -447,8 +1415,7 @@ pub(crate) fn peval_static(
     }
 }
 
-/// Functions some action's effect touches — the complement of "static", the
-/// list of what's still in play.
+/// Functions modified by some action effect (so the complement is "static").
 fn modified_functions(domain: &Domain) -> HashSet<String> {
     fn walk(e: &Effect, out: &mut HashSet<String>) {
         match e {
@@ -467,11 +1434,10 @@ fn modified_functions(domain: &Domain) -> HashSet<String> {
     out
 }
 
-/// Does metric fluent `fname` clear the bar to fold into total-cost — never
-/// runs backward, only forward? Clears it only when every effect on it is
-/// `(increase fname X)`, X either a non-negative constant or a static
-/// fluent whose init values never dip below zero. Returns `Some(reason)`
-/// the instant it doesn't.
+/// Can metric fluent `fname` be folded into total-cost (monotone non-decreasing)?
+/// Yes iff every effect on it is `(increase fname X)` where X is a non-negative
+/// constant, or a STATIC function whose init values are all non-negative. Returns
+/// `Some(reason)` if not foldable.
 fn fluent_foldable(domain: &Domain, problem: &Problem, fname: &str) -> Option<String> {
     let modified = modified_functions(domain);
     let static_nonneg = |g: &str| -> bool {
@@ -524,8 +1490,7 @@ fn fluent_foldable(domain: &Domain, problem: &Problem, fname: &str) -> Option<St
     bad
 }
 
-/// `coeff * x`, dressed as an Expr — skips the pointless `(* 1 x)` wrapper
-/// when coeff is 1.
+/// `coeff * x` as an Expr (avoids a `(* 1 x)` wrapper when coeff is 1).
 fn scaled_expr(coeff: f64, x: &Expr) -> Expr {
     if coeff == 1.0 {
         x.clone()
@@ -534,8 +1499,8 @@ fn scaled_expr(coeff: f64, x: &Expr) -> Expr {
     }
 }
 
-/// Cast a shadow: for every `(increase fname X)` buried in `eff`, mint a
-/// matching `(increase total-cost coeff*X)`.
+/// Collect `(increase total-cost coeff*X)` mirrors for each `(increase fname X)`
+/// found inside `eff`.
 fn collect_cost_mirror(eff: &Effect, fname: &str, coeff: f64, out: &mut Vec<Effect>) {
     match eff {
         Effect::And(v) => v
@@ -554,8 +1519,8 @@ fn collect_cost_mirror(eff: &Effect, fname: &str, coeff: f64, out: &mut Vec<Effe
     }
 }
 
-/// Pull the (name, formula) preference roster off a goal — forall-expanded
-/// over `objs` — ready for independent scoring and compilation.
+/// Extract the (name, formula) preference INSTANCES from a goal (forall-expanded
+/// over `objs`) — for independent scoring and compilation.
 pub fn preferences(goal: &Formula, objs: &HashMap<Sym, Vec<Sym>>) -> Vec<(String, Formula)> {
     let mut hard = Vec::new();
     let mut prefs = Vec::new();
@@ -564,12 +1529,11 @@ pub fn preferences(goal: &Formula, objs: &HashMap<Sym, Vec<Sym>>) -> Vec<(String
     prefs
 }
 
-/// The going rate on each preference — one weight per instance name.
-/// Weight 1 across the board with no metric watching; otherwise whatever
-/// `(is-violated name)`'s coefficient says, 0 if the metric never mentions
-/// it at all. Reads both goal preferences and — since 0.7 Phase 2 —
-/// `(:constraints ...)` constraint-preferences; they share one
-/// `(is-violated name)` ledger and the same defaults.
+/// Effective metric weight per preference INSTANCE name (default 1 with no
+/// metric, else the `(is-violated name)` coefficient, 0 if unreferenced).
+/// Enumerates goal preferences AND (since 0.7 Phase 2) `(:constraints ...)`
+/// constraint-preferences — both share the one `(is-violated name)`
+/// namespace and the same defaults.
 pub fn pref_weights(domain: &Domain, problem: &Problem) -> HashMap<String, f64> {
     let mut w = HashMap::new();
     let mut tc = 0.0;
@@ -614,48 +1578,41 @@ pub fn pref_weights(domain: &Domain, problem: &Problem) -> HashMap<String, f64> 
 pub struct Compiled {
     pub domain: Domain,
     pub problem: Problem,
-    /// True if the original order was to drive it down. Informational —
-    /// maximize metrics get flipped and normalized to minimize before
-    /// compile-time; see `maximized`.
+    /// The metric's ORIGINAL direction was minimize (informational; maximize
+    /// metrics are normalized to minimize at compile — see `maximized`).
     pub minimize: bool,
-    /// The original order was maximize, and it got turned around by
-    /// negation to fit the house's minimize-only frame. The optimizer's
-    /// value V maps back to the true metric as `-(V + metric_konst)` — go
-    /// through [`Compiled::display_metric`], never do it by hand.
+    /// The original metric was `maximize` and was normalized to minimize by
+    /// negation: the optimizer's value V maps back to the original metric as
+    /// `-(V + metric_konst)` — use [`Compiled::display_metric`].
     pub maximized: bool,
-    /// The flat term riding on the normalized objective — invisible to the
-    /// optimizer (a constant never moves an argmin) but needed the moment
-    /// anyone asks what the original metric's number actually is (IPC6
-    /// net benefit's `(- CONST ...)` shape).
+    /// Affine constant of the NORMALIZED (minimized) objective, dropped from
+    /// optimization (constants never change the argmin) but needed to report
+    /// the original metric's value (IPC6 net benefit's `(- CONST ...)`).
     pub metric_konst: f64,
     pub n_prefs: usize,
     pub warn_other: bool,
-    /// Set the instant the metric steps outside supported territory —
-    /// maximize, negative weight, a scaled or non-monotone total-cost.
-    /// The caller drops to a satisficing plan rather than optimize an
-    /// objective it can't actually verify.
+    /// Set if the metric is outside the supported class (maximize / negative
+    /// weight / scaled or non-monotone total-cost). The caller falls back to a
+    /// satisficing plan instead of silently optimizing the wrong objective.
     pub unsupported: Option<String>,
-    /// Names of the ghost actions Keyder-Geffner minted — stripped clean
-    /// out of the final plan before anyone sees it.
+    /// Names of the synthetic Keyder-Geffner actions (stripped from the plan).
     pub synthetic: HashSet<String>,
-    /// (forgo-action name, weight) — the price sheet, one line per
-    /// preference instance.
+    /// (forgo-action name, weight) per preference instance.
     pub forgos: Vec<(String, f64)>,
-    /// Fires when some numeric metric term got folded into total-cost —
-    /// mirrored `increase` effects riding on real actions, rovers' travel
-    /// costs among them. Tasks carrying this flag route to the legacy
-    /// compiled-goal branch-and-bound instead: real-action cost hands it an
-    /// honest gradient, and the closure search runs worse there, caught in
-    /// continuous tightening churn.
+    /// True when a numeric metric term was FOLDED into total-cost (mirrored
+    /// `increase` effects on real actions, e.g. rovers' traverse costs). The
+    /// metric optimizer routes such tasks to the legacy compiled-goal B&B —
+    /// real-action cost gives it a genuine gradient, and the closure search
+    /// measures worse there (continuous tightening churn).
     pub folded_metric: bool,
 }
 
 impl Compiled {
-    /// Carry the optimizer's minimized number back to what the original
-    /// metric would have said. Identity for a plain minimize metric — its
-    /// constant sits at 0 in every IPC shape. `-(V + konst)` for a
-    /// normalized maximize metric — IPC6 net benefit's `maximize (- 70 X)`
-    /// optimizes `minimize X` with konst = -70, and reports back `70 - X`.
+    /// Map the optimizer's minimized value back to the ORIGINAL metric's
+    /// value: identity for plain minimize metrics (their constant is 0 in
+    /// every IPC form), `-(V + konst)` for normalized maximize metrics —
+    /// e.g. IPC6 net benefit `maximize (- 70 X)` optimizes `minimize X`
+    /// with konst = -70 and reports `70 - X`.
     pub fn display_metric(&self, optimized: f64) -> f64 {
         let m = optimized + self.metric_konst;
         if self.maximized {
@@ -666,14 +1623,13 @@ impl Compiled {
     }
 }
 
-/// Does `total-cost` only ever climb, never fall, anywhere in this domain?
-/// Branch-and-bound pruning is only trustworthy if it does. Any decrease,
-/// scale, or assign on total-cost breaks that promise outright; an
-/// increase stays honest when its amount is a non-negative constant, or a
-/// static fluent whose init values never drop below zero — no action
-/// reaches it, so it can't turn on you later. That covers the IPC6 shape
-/// `(increase (total-cost) (travel-fast ?f1 ?f2))` running through the
-/// elevators, crew-planning, and openstacks net-benefit domains.
+/// Is `total-cost` monotone non-decreasing across the domain? Branch-and-bound
+/// cost pruning is only sound if it is. Any decrease/scale/assign on total-cost
+/// breaks monotonicity; an increase is monotone when its amount is a
+/// non-negative constant OR a STATIC fluent whose every init value is >= 0
+/// (no action modifies it, so it can never turn negative) — the IPC6 shape
+/// `(increase (total-cost) (travel-fast ?f1 ?f2))` used by the elevators /
+/// crew-planning / openstacks net-benefit domains.
 fn cost_monotone(domain: &Domain, problem: &Problem) -> bool {
     let modified = modified_functions(domain);
     let static_nonneg = |g: &str| -> bool {
@@ -719,8 +1675,7 @@ fn cost_monotone(domain: &Domain, problem: &Problem) -> bool {
     ok
 }
 
-/// Burn the soft goals out of the picture — recast the whole job as a
-/// classical, cost-priced problem, Keyder–Geffner style.
+/// Compile soft goals away into a classical+cost problem (Keyder–Geffner).
 pub fn compile(domain: &Domain, problem: &Problem) -> Compiled {
     let objs = crate::ground::objects_by_type(domain, problem);
     let mut hard = Vec::new();
@@ -807,7 +1762,14 @@ pub fn compile(domain: &Domain, problem: &Problem) -> Compiled {
     // monotone, under forall) are left out and surfaced via `warn_other`.
     let mut metric_other = other;
     let mut folded_metric = false;
-    for (fname, &coeff) in &others {
+    // In NAME order: `others` is a hash map, and walking it as it lies
+    // appended the mirrors -- two metric fluents one action increases, e.g.
+    // settlers' labour and resource-use -- in an order that changed from
+    // run to run, and the grounded task with it (found by the 0.32 flat
+    // leaf's differential: one binary, two fingerprints).
+    let mut folded_terms: Vec<(&String, &f64)> = others.iter().collect();
+    folded_terms.sort_by(|a, b| a.0.cmp(b.0));
+    for (fname, &coeff) in folded_terms {
         if coeff == 0.0 {
             continue;
         }
@@ -1014,7 +1976,7 @@ pub fn compile(domain: &Domain, problem: &Problem) -> Compiled {
     }
 }
 
-/// What the cost fluent reads once `ops` has run clean, start to finish.
+/// Final value of the cost fluent after executing `ops` from the initial state.
 pub(crate) fn plan_cost(task: &PackedTask, ops: &[usize], cf: usize) -> f64 {
     let mut s = task.initial();
     for &oi in ops {
@@ -1031,54 +1993,47 @@ pub struct MetricResult {
     pub ops: Vec<usize>,
     pub cost: f64,
     pub iterations: usize,
-    /// True only when the search burned the whole space dry and proved no
-    /// cheaper plan exists. False when a resource bound — MAX_EVAL,
-    /// MAX_ITERS — cut it off first; `cost` is then just the best found,
-    /// no proof behind it.
+    /// True only if the search exhausted the space proving no cheaper plan
+    /// exists. False if a resource bound (MAX_EVAL / MAX_ITERS) cut it short, in
+    /// which case `cost` is the best found, not provably optimal.
     pub proven: bool,
 }
 
-/// Drive `cost_fluent` — the total weight of broken promises — down through
-/// relax-and-tighten: an EHC first incumbent, then SGPlan-style
-/// force-collect tightening (the highest-weight preferences get strong-armed
-/// into satisfaction), then a bounded branch-and-bound polish to finish.
-/// `forgos` are the (op-id, weight) roster of the synthetic forgo actions.
+/// Minimize `cost_fluent` (total preference-violation weight) by relax-and-tighten:
+/// an EHC first incumbent, then SGPlan-style force-collect tightening (force the
+/// highest-weight preferences to actually be satisfied), then a bounded B&B polish.
+/// `forgos` are the (op-id, weight) of the synthetic forgo actions.
 /// Default per-`occupancy²` weight for the renewable-resource guidance term.
 ///
-/// **Off by default — on purpose, not by oversight.** A swept run
-/// (FF_RES_WEIGHT × FF_RES_THRESH on openstacks p01–p05) confirmed a soft
-/// occupancy penalty never lowers the metric: small weights make it worse
-/// — penalizing live occupancy chokes the start→make→ship pipeline the
-/// plan actually needs, so a started-but-unshipped order gets hit twice,
-/// once for the forgone preference and once for occupancy — and large
-/// thresholds just sit inert. There's a reason for that, not a gap:
-/// openstacks runs min-open-stacks scheduling, where an order's products
-/// must be built while the order is open, forcing orders sharing a
-/// product to stay open together — the MOSP/pathwidth constraint. That's
-/// a combinatorial peak/throughput objective, and no per-state penalty
-/// touches it. Closing that gap takes the ESPC partition+penalty loop, or
-/// a real scheduler — not this term.
+/// **Off (0) by default — deliberately.** A swept experiment (FF_RES_WEIGHT ×
+/// FF_RES_THRESH on openstacks p01–p05) showed a soft occupancy penalty never
+/// lowers the metric: small weights *raise* it (penalizing live occupancy
+/// suppresses the necessary start→make→ship pipeline — a started-but-unshipped
+/// order carries both a forgone-pref penalty and occupancy cost), and large
+/// thresholds are inert. This is principled: openstacks is min-open-stacks
+/// scheduling (an order's products must be made while it is *started*, so orders
+/// sharing a product must be open simultaneously — the MOSP/pathwidth constraint),
+/// a combinatorial *peak/throughput* objective that no per-state penalty can
+/// express. Closing that gap needs the ESPC partition+penalty loop or a real
+/// scheduler, not this term.
 ///
-/// The detection and the concrete-state hook stay on the books as the
-/// foundation for capacity-aware scheduling to come — numeric resources,
-/// and renewable-resource feasibility in the temporal planner, where
-/// capacity is a hard wall, the case that actually matters for durative
-/// resource allocation. Override at runtime with `FF_RES_WEIGHT` /
-/// `FF_RES_THRESH` to run your own experiment.
+/// The detection + concrete-state hook are kept as the **foundation** for
+/// capacity-aware scheduling (numeric resources, and renewable-resource
+/// feasibility in the temporal planner — where capacity is a *hard* constraint,
+/// the case that actually matters for durative resource allocation). Override at
+/// runtime with `FF_RES_WEIGHT` / `FF_RES_THRESH` to experiment.
 const RES_WEIGHT_DEFAULT: i64 = 0;
 
-/// Default `SearchCfg::w_c` for the folded-numeric-metric legacy
-/// branch-and-bound. Zero, and zero on purpose: the 2026-07 rovers p01–p08
-/// sweep (w_c ∈ {0, 0.25, 0.5, 1, 2, 5}) showed every non-zero weight
-/// collapsing quality straight down to the all-forgo floor — p01 went
-/// 935.3 to 1162.1, p07 came back with nothing at all. Accumulated cost
-/// only ever climbs along a path, so ordering by it buries the deep
-/// goal-reaching prefixes the tightening loop needs beneath shallow, cheap
-/// decoys, and the bounded searches stop finding any plan under the
-/// incumbent. The closure-path probe read neutral, identical metrics
-/// either way. What actually moved rovers was the escalating retry — p02
-/// climbed 659.3 to 596.7, p05 climbed 649.9 to 523.3. `w_c` stays on the
-/// shelf for anyone who wants to run it again, via `FF_PREF_COST_WEIGHT`.
+/// Default `SearchCfg::w_c` for the FOLDED-numeric-metric legacy B&B. ZERO ON
+/// PURPOSE: the 2026-07 rovers p01–p08 sweep (w_c ∈ {0, 0.25, 0.5, 1, 2, 5})
+/// showed every non-zero weight COLLAPSES quality to the all-forgo floor
+/// (p01: 935.3 → 1162.1; p07: no result at all) — accumulated cost only grows
+/// along a path, so cost-ordering buries the deep goal-reaching prefixes the
+/// tightening B&B needs behind shallow cheap ones, and the bounded searches
+/// stop finding ANY plan under the incumbent. The closure-path probe was
+/// neutral (identical metrics). The rovers gains came from the escalating
+/// retry instead (p02 659.3→596.7, p05 649.9→523.3). `w_c` stays available
+/// for experiments via `FF_PREF_COST_WEIGHT`.
 const COST_WEIGHT_FOLDED_DEFAULT: f64 = 0.0;
 
 pub fn metric_optimize(
@@ -1276,8 +2231,18 @@ pub fn hard_goal_plan(
     threads: usize,
     cfg: SearchCfg,
 ) -> Option<Vec<String>> {
+    hard_goal_plan_with_task(domain, problem, threads, cfg).0
+}
+
+/// [`hard_goal_plan`], keeping the grounded task for the polish ([`SeedTask`]).
+pub fn hard_goal_plan_with_task(
+    domain: &Domain,
+    problem: &Problem,
+    threads: usize,
+    cfg: SearchCfg,
+) -> (Option<Vec<String>>, Option<SeedTask>) {
     if std::env::var("FF_PREF_NO_SEED").is_ok() {
-        return None;
+        return (None, None);
     }
     let dbg = std::env::var("FF_RES_DEBUG").is_ok();
     let t0 = crate::clock::Clock::now();
@@ -1288,8 +2253,17 @@ pub fn hard_goal_plan(
         .map(|rem| rem * (1.0 - frac))
         .and_then(crate::search::tighten_deadline);
     match crate::ground::ground(domain, problem, threads) {
-        crate::ground::Outcome::GoalTrue => Some(Vec::new()),
+        // A trivial hard goal (every goal a preference): the plan is empty,
+        // and the task the polish wants is grounded by force.
+        crate::ground::Outcome::GoalTrue => (
+            Some(Vec::new()),
+            crate::ground::ground_task(domain, problem, threads).map(|task| SeedTask {
+                task,
+                ground_secs: t0.elapsed_secs(),
+            }),
+        ),
         crate::ground::Outcome::Task(hard) => {
+            let ground_secs = t0.elapsed_secs();
             // EHC is what finds this plan when anything does; it gets the
             // larger share of the wall here (see `SearchCfg::ehc_wall_frac`).
             let cfg = SearchCfg {
@@ -1305,14 +2279,33 @@ pub fn hard_goal_plan(
                     t0.elapsed_secs()
                 );
             }
-            Some(
-                o.ops?
-                    .into_iter()
+            let names = o.ops.map(|ops| {
+                ops.into_iter()
                     .map(|oi| hard.op_display[oi].clone())
-                    .collect(),
+                    .collect()
+            });
+            (
+                names,
+                Some(SeedTask {
+                    task: hard,
+                    ground_secs,
+                }),
             )
         }
-        _ => None,
+        other => {
+            if dbg {
+                eprintln!(
+                    "[seed0] hard-goal grounding gave no task ({}) after {:.2} s",
+                    match &other {
+                        crate::ground::Outcome::GoalFalse(why) => format!("goal false: {why}"),
+                        crate::ground::Outcome::WallExhausted(why) => format!("wall: {why}"),
+                        _ => "not a task".to_string(),
+                    },
+                    t0.elapsed_secs()
+                );
+            }
+            (None, None)
+        }
     }
 }
 
@@ -1357,7 +2350,19 @@ pub fn hard_goal_seed(
     threads: usize,
     cfg: SearchCfg,
 ) -> Option<Vec<usize>> {
-    lift_seed(compiled, &hard_goal_plan(domain, problem, threads, cfg)?)
+    hard_goal_seed_with_task(domain, problem, compiled, threads, cfg).0
+}
+
+/// [`hard_goal_seed`], keeping the grounded task for the polish.
+pub fn hard_goal_seed_with_task(
+    domain: &Domain,
+    problem: &Problem,
+    compiled: &PackedTask,
+    threads: usize,
+    cfg: SearchCfg,
+) -> (Option<Vec<usize>>, Option<SeedTask>) {
+    let (names, seed) = hard_goal_plan_with_task(domain, problem, threads, cfg);
+    (names.and_then(|n| lift_seed(compiled, &n)), seed)
 }
 
 fn metric_optimize_inner(
@@ -1715,6 +2720,10 @@ fn metric_optimize_inner(
     const PROFILES: &[(f64, f64)] = &[(1.0, 2.0), (1.0, 8.0), (2.0, 3.0), (0.0, 1.0)];
     let anytime = std::env::var("FF_PREF_GREEDY").is_err();
     let restarts = anytime && std::env::var("FF_PREF_NO_RESTARTS").is_err();
+    // RWA* (0.31 Lane E probe, see `rwa_schedule`): the default sweep's
+    // weight steps down the schedule on every improvement.
+    let rwa = rwa_schedule();
+    let mut rwa_step = 0usize;
     let mut spent = 0usize;
     let mut escalated = false;
     let mut rung = 0usize;
@@ -1735,10 +2744,13 @@ fn metric_optimize_inner(
             refine_cfg.max_eval.min(budget - spent)
         };
         let iter_cfg = if rung == 0 {
-            SearchCfg {
-                max_eval: cap,
-                anytime,
-                ..refine_cfg.with_cost_weight(cost_w)
+            match &rwa {
+                Some(sched) => rwa_cfg(refine_cfg.with_cost_weight(cost_w), sched, rwa_step, cap),
+                None => SearchCfg {
+                    max_eval: cap,
+                    anytime,
+                    ..refine_cfg.with_cost_weight(cost_w)
+                },
             }
         } else {
             let (wg, wh) = PROFILES[rung - 1];
@@ -1760,19 +2772,44 @@ fn metric_optimize_inner(
             Some(&sat),
         );
         spent += evaluated;
+        // Snapshot the rung that ran: the match below re-arms the ladder
+        // before narrating an improvement.
+        let (ran_rung, ran_escalated) = (rung, escalated);
+        let narrate = |outcome: Option<f64>| {
+            bnb_narrate(
+                "legacy",
+                iterations,
+                &iter_cfg,
+                ran_rung,
+                ran_escalated,
+                rwa.as_ref().map(|_| rwa_step),
+                bound,
+                outcome,
+                evaluated,
+                capped,
+                spent,
+                budget,
+            )
+        };
         match opt {
             Some(ops) => {
                 escalated = false;
                 rung = 0; // an improvement re-arms the ladder
                 let cost = plan_cost(task, &ops, cost_fluent);
+                narrate(Some(cost));
                 best = Some((ops, cost));
                 if cost <= 0.0 {
                     proven = true; // cannot beat zero cost
                     break;
                 }
                 bound = cost; // next plan must be strictly cheaper (prune cost >= bound)
+                if let Some(sched) = &rwa {
+                    // RWA*: restart one step lower on the schedule.
+                    rwa_step = (rwa_step + 1).min(sched.len() - 1);
+                }
             }
             None => {
+                narrate(None);
                 // A capped failure is inconclusive: diversify the open-list
                 // order first (same bound, different region), then retry the
                 // same bound with all remaining budget (see the closure
@@ -1802,9 +2839,8 @@ fn metric_optimize_inner(
     })
 }
 
-/// The shared tightening allowance, counted in evaluated states — never
-/// the clock — spent by both metric branch-and-bound loops alike. Results
-/// come out the same regardless of thread count.
+/// The shared deterministic tightening budget (evaluated-state count) for both
+/// metric B&B loops — never wall-clock, so results are thread-independent.
 fn pref_eval_budget() -> usize {
     std::env::var("FF_PREF_EVAL_BUDGET")
         .ok()
@@ -1812,10 +2848,108 @@ fn pref_eval_budget() -> usize {
         .unwrap_or(2_000_000)
 }
 
-/// Each preference's DNF disjunct, laid out as fact-sets — the
-/// `P3COLLECT-i` ops' non-P3 positive precondition facts, one set per
-/// disjunct. Same extraction the guidance and the seeds already run,
-/// surfaced once here for the selection layer.
+/// RESTARTING WEIGHTED A* over the compiled task (0.31 Lane E's probe;
+/// Richter, Thayer & Ruml ICAPS 2010, `docs/papers/richter-etal-2010-
+/// joy-of-forgetting.pdf`): `FF_PREF_RWA=1` arms the default weight
+/// schedule, `FF_PREF_RWA=5,3,2,1.5,1` a schedule of the caller's. `None`
+/// (unset, empty, `0`) leaves both loops byte-identical.
+///
+/// What it changes, and what it keeps. Every sweep of the B&B already
+/// starts at the root (`solve_*_bounded` rebuild from `task.initial()`),
+/// so "restart" is free; what the loops do today on an IMPROVEMENT is the
+/// opposite of the paper — the in-sweep anytime drain keeps the stale
+/// open list, and the stall ladder re-arms to the DEFAULT weight (5) on
+/// every improvement, so the weight never comes down. Under the schedule a
+/// sweep returns on its first improving plan (`anytime` off), and the next
+/// sweep restarts from the root one step LOWER on the schedule: greedy
+/// first for a fast incumbent, then progressively nearer A* for the plan
+/// the greedy ordering walked past. The stall ladder (`PROFILES`, half-cap
+/// rungs under the same bound) and the final escalation stay as they are;
+/// an RWA* sweep is the `rung == 0` shape. The paper's second half — a
+/// heuristic cache across restarts — has nothing to attach to (no h cache
+/// exists in `search_from`); the probe reads whether the restart alone
+/// moves the ten worst trucks/tpp cells (roadmap-0.31.md, Lane E's
+/// groundwork read) before anyone builds one.
+///
+/// The schedule is clamped at its last entry: once there, every further
+/// improvement restarts at that weight.
+fn rwa_schedule() -> Option<Vec<f64>> {
+    const DEFAULT: [f64; 5] = [5.0, 3.0, 2.0, 1.5, 1.0];
+    let v = std::env::var("FF_PREF_RWA").ok()?;
+    let v = v.trim();
+    if v.is_empty() || v == "0" {
+        return None;
+    }
+    if v == "1" || v.eq_ignore_ascii_case("on") {
+        return Some(DEFAULT.to_vec());
+    }
+    let parsed: Vec<f64> = v
+        .split(',')
+        .filter_map(|s| s.trim().parse::<f64>().ok())
+        .filter(|w| w.is_finite() && *w > 0.0)
+        .collect();
+    Some(if parsed.is_empty() {
+        DEFAULT.to_vec()
+    } else {
+        parsed
+    })
+}
+
+/// The `rung == 0` sweep config under the RWA* schedule: `base`'s every
+/// other field (cost weight, h_cost, pref_ops, …), the schedule's weight
+/// at `step` as w_h over w_g = 1, first-improvement acceptance.
+fn rwa_cfg(base: SearchCfg, schedule: &[f64], step: usize, cap: usize) -> SearchCfg {
+    let w = schedule[step.min(schedule.len() - 1)];
+    let weights = SearchCfg::from_weights(1.0, w, Some(cap));
+    SearchCfg {
+        w_g: weights.w_g,
+        w_h: weights.w_h,
+        max_eval: cap,
+        anytime: false,
+        ..base
+    }
+}
+
+/// `FF_RES_DEBUG` narration of one B&B sweep — the probe's eyes: which
+/// ordering ran, against what bound, and what it brought back.
+#[allow(clippy::too_many_arguments)]
+fn bnb_narrate(
+    loop_name: &str,
+    iteration: usize,
+    cfg: &SearchCfg,
+    rung: usize,
+    escalated: bool,
+    rwa_step: Option<usize>,
+    bound: f64,
+    outcome: Option<f64>,
+    evaluated: usize,
+    capped: bool,
+    spent: usize,
+    budget: usize,
+) {
+    if std::env::var("FF_RES_DEBUG").is_err() {
+        return;
+    }
+    let order = match rwa_step {
+        Some(s) if rung == 0 => format!("rwa step {s}"),
+        _ if rung == 0 => "default".to_string(),
+        _ => format!("profile {rung}"),
+    };
+    eprintln!(
+        "[bnb/{loop_name}] sweep {iteration}: {order} w_h/w_g={:.2}{} bound {bound:.3} -> {} ({evaluated} evals{}, spent {spent}/{budget})",
+        cfg.w_h as f64 / cfg.w_g.max(1) as f64,
+        if escalated { " ESCALATED" } else { "" },
+        match outcome {
+            Some(c) => format!("plan cost {c:.3}"),
+            None => "none".to_string(),
+        },
+        if capped { ", capped" } else { "" },
+    );
+}
+
+/// Each preference's DNF disjunct fact-sets: the `P3COLLECT-i` ops' non-P3
+/// positive precondition facts, one set per disjunct — the same extraction
+/// the guidance and the seeds use, exposed once for the selection layer.
 fn pref_dnf(
     task: &PackedTask,
     forgos: &[(usize, f64)],
@@ -1849,18 +2983,16 @@ fn pref_dnf(
     dnf
 }
 
-/// The selection seed (0.6 headline; docs/forensics-tpp.md): solve the
-/// preference-subset selection exactly (`crate::selection`), then aim at
-/// the chosen facts as one concrete hard-goal target — the kind of
-/// coordination the h-guided search structurally cannot see coming (goods5
-/// held at L2 purely so goods6 can match it later). Nothing in the model
-/// guarantees the chosen facts are jointly reachable, so a failed target
-/// run bans the fact with the costliest relaxed completion — the best
-/// deterministic guess at the culprit — re-selects, and tries again,
-/// bounded by `MAX_REPAIRS` and its own slice of the budget. Returns the
-/// incumbent candidate plus the selection bound; when `final == bound`,
-/// that's proof, not a guess, that it's optimal. All of it billed to the
-/// caller's deterministic budget.
+/// SELECTION SEED (0.6 headline; docs/forensics-tpp.md): solve the
+/// preference-subset selection EXACTLY (`crate::selection`), then plan to the
+/// chosen facts as one concrete hard-goal target — coordination the h-guided
+/// search structurally cannot discover (goods5 held at L2 purely so goods6
+/// can match it). Joint reachability is not guaranteed by the model, so a
+/// failed target attempt BANS the chosen fact with the costliest relaxed
+/// completion (the best deterministic culprit guess), re-selects, and retries
+/// — bounded by `MAX_REPAIRS` and its budget slice. Returns the incumbent
+/// candidate plus the selection BOUND (admissible: `final == bound` proves
+/// optimality). Charged to the caller's deterministic budget.
 type SeedOutcome = (Option<(Vec<usize>, f64)>, Option<f64>, usize);
 
 #[allow(clippy::too_many_arguments)]
@@ -2035,37 +3167,33 @@ fn selection_seed(
     (None, bound_out, spent)
 }
 
-/// The partitioned closure seed — ESPC increment 3, generalized past
-/// deadline pairs: build a high-quality incumbent out of per-component
-/// stages before the monolithic tightening loop even gets a turn.
-/// Motivation, measured not guessed: the remaining tpp/pathways/trucks
-/// tails are direction-bound — identical metrics even at 4× the eval
-/// budget — so the fix has to be a structurally different plan
-/// constructor, not a bigger number. The construction, step by step:
+/// PARTITIONED CLOSURE SEED — ESPC increment 3, generalized past deadline
+/// pairs: compose a high-quality incumbent from per-component stages BEFORE
+/// the monolithic tightening loop runs. Measured motivation: the remaining
+/// tpp/pathways/trucks tails are DIRECTION-bound (identical metrics at 4× the
+/// eval budget), so the fix is a structurally different plan constructor, not
+/// more budget. The construction:
 ///
 /// 1. Candidate selection — for every unsatisfied preference, price its
-///    cheapest positive disjunct with a cost-aware relaxed plan off the
-///    initial state (`heuristic::relaxed_plan_cost`); keep it only if the
-///    estimate stays under its violation weight — deliverable at a
-///    profit. Real hard-goal facts enter as mandatory, no pricing needed.
+///    cheapest positive disjunct with a cost-aware relaxed plan from the
+///    initial state (`heuristic::relaxed_plan_cost`); keep it iff the estimate
+///    does not exceed its violation weight (deliverable at a profit). Real
+///    hard-goal facts enter as MANDATORY candidates.
 /// 2. Components — union-find over the candidates' facts through the
-///    invariant-synthesis mutex variables; two candidates interact only
-///    when their facts share a variable, ungrouped facts stand alone.
-///    Needs at least 2 components before this diverges from the
-///    monolithic path at all.
-/// 3. Composition — one P3-masked, satisfaction-guided stage per
-///    component, run on the evolving state in deterministic order (min
-///    fact id first). Mandatory facts from finished components are
-///    protected — no op gets to delete them. An infeasible stage drops
-///    its priciest optional preference and tries again; a stage that
-///    can't even hold its mandatory facts kills the seed outright.
-/// 4. The exact phase tail closes the bookkeeping, and the composed plan
-///    becomes the tightening loop's opening incumbent only if it beats
-///    the plain init-tail one. Every eval the stages spend gets charged
-///    against the same deterministic budget the loop is already burning.
+///    invariant-synthesis mutex variables (two candidates interact iff their
+///    facts share a variable; ungrouped facts are private). Needs ≥ 2
+///    components to differ from the monolithic path.
+/// 3. Composition — one P3-masked, satisfaction-guided stage per component on
+///    the evolving state (deterministic order: min fact id). Mandatory facts
+///    of DONE components are protected (ops deleting them are forbidden). An
+///    infeasible stage drops its priciest optional preference and retries;
+///    a stage that cannot even meet its mandatory facts aborts the seed.
+/// 4. The exact phase tail closes the bookkeeping and the composed plan
+///    becomes the tightening loop's starting incumbent iff it beats the
+///    init-tail one. Stage evals are charged against the SAME deterministic
+///    budget the loop spends.
 ///
-/// `FF_PREF_MONO=1` shuts the composed seed off — falls back to the
-/// monolithic path, bit-for-bit compatible.
+/// `FF_PREF_MONO=1` disables the composed seed (monolithic path, bit-compat).
 #[allow(clippy::too_many_arguments)]
 fn compose_pref_seed(
     task: &PackedTask,
@@ -2412,23 +3540,20 @@ fn compose_pref_seed(
     Some((plan, cost, spent))
 }
 
-/// The exact-closure metric optimizer (see `metric_optimize` step 2):
-/// anytime branch-and-bound, each iteration walking real states under a
-/// metric-bounded gate — `cost-so-far + closure(state) < bound`, closure
-/// being the exact weight the phase tail is about to forgo — then bolting
-/// the tail on at the end. Every valid compiled plan factors as a real
-/// prefix, a `P3END`, and a collect/forgo permutation whose optimal
-/// closure IS the tail — so a search that runs the space dry, no cap,
-/// proves optimality outright.
+/// The exact-closure metric optimizer (see `metric_optimize` step 2): anytime
+/// B&B where each iteration searches REAL states under a metric-bounded
+/// acceptance test (`cost-so-far + closure(state) < bound`, closure = the exact
+/// weight the phase tail will forgo), then appends the tail. Every valid
+/// compiled plan is a real prefix + `P3END` + a collect/forgo permutation whose
+/// optimal closure IS the tail, so un-capped exhaustion proves optimality.
 ///
-/// The opening incumbent is the tail run straight off the initial state —
-/// whenever the real hard goal already holds there, which is always true
-/// on the pure-preference IPC-5 tracks — so even the biggest instances
-/// report a metric instantly, no wait. The tightening budget is a
-/// deterministic count of evaluated states (`FF_PREF_EVAL_BUDGET`,
-/// default 2M) — never the clock — so results hold steady no matter how
-/// many threads are running. Returns `None`, routing to the legacy
-/// fallback, only when no incumbent could be built at all.
+/// The first incumbent is the tail applied directly to the initial state
+/// (whenever the real hard goal already holds there — always, on the pure-
+/// preference IPC-5 tracks), so even the largest instances report a metric
+/// instantly. The tightening budget is a DETERMINISTIC evaluated-state count
+/// (`FF_PREF_EVAL_BUDGET`, default 2M) — never wall-clock — so results are
+/// thread-count independent. Returns `None` (→ legacy fallback) only when no
+/// incumbent could be produced at all.
 #[allow(clippy::too_many_arguments)]
 fn metric_optimize_closure(
     task: &PackedTask,
@@ -2628,6 +3753,10 @@ fn metric_optimize_closure(
     let no_escalate = std::env::var("FF_PREF_NO_ESCALATE").is_ok();
     let anytime = std::env::var("FF_PREF_GREEDY").is_err();
     let restarts = anytime && std::env::var("FF_PREF_NO_RESTARTS").is_err();
+    // RWA* (0.31 Lane E probe, see `rwa_schedule`): the default sweep's
+    // weight steps down the schedule on every improvement.
+    let rwa = rwa_schedule();
+    let mut rwa_step = 0usize;
     let mut escalated = false;
     let mut rung = 0usize; // 0 = default profile; 1..=len = PROFILES
     while iterations < MAX_ITERS && spent < budget {
@@ -2650,10 +3779,13 @@ fn metric_optimize_closure(
             cfg.max_eval.min(budget - spent)
         };
         let iter_cfg = if rung == 0 {
-            SearchCfg {
-                max_eval: cap,
-                anytime,
-                ..cfg
+            match &rwa {
+                Some(sched) => rwa_cfg(cfg, sched, rwa_step, cap),
+                None => SearchCfg {
+                    max_eval: cap,
+                    anytime,
+                    ..cfg
+                },
             }
         } else {
             let (wg, wh) = PROFILES[rung - 1];
@@ -2677,6 +3809,25 @@ fn metric_optimize_closure(
             Some(sat),
         );
         spent += evaluated;
+        // Snapshot the rung that ran: the match below re-arms the ladder
+        // before narrating an improvement.
+        let (ran_rung, ran_escalated) = (rung, escalated);
+        let narrate = |outcome: Option<f64>| {
+            bnb_narrate(
+                "closure",
+                iterations,
+                &iter_cfg,
+                ran_rung,
+                ran_escalated,
+                rwa.as_ref().map(|_| rwa_step),
+                bound,
+                outcome,
+                evaluated,
+                capped,
+                spent,
+                budget,
+            )
+        };
         match opt {
             Some(mut ops) => {
                 escalated = false;
@@ -2693,14 +3844,20 @@ fn metric_optimize_closure(
                 }
                 ops.extend(tail_ops);
                 let cost = plan_cost(task, &ops, cost_fluent);
+                narrate(Some(cost));
                 best = Some((ops, cost));
                 if cost <= 0.0 {
                     proven = true;
                     break;
                 }
                 bound = cost;
+                if let Some(sched) = &rwa {
+                    // RWA*: restart one step lower on the schedule.
+                    rwa_step = (rwa_step + 1).min(sched.len() - 1);
+                }
             }
             None => {
+                narrate(None);
                 if capped && !no_escalate {
                     // Diversify first: same bound, different open-list order.
                     if restarts && rung < PROFILES.len() && budget > spent {
@@ -2730,15 +3887,13 @@ fn metric_optimize_closure(
     })
 }
 
-/// `P3COLLECT-i` op ids, one bucket per preference index, ascending — the
-/// shared scan behind the satisfaction guidance, the deadline guidance,
-/// the phase tail, and the closure cost, all reading off the same table.
-/// A phi whose DNF splits into several disjuncts grounds to several ops,
-/// all sharing the name `P3COLLECT-i` — one per disjunct — which is why
-/// the value is a Vec: phi holds the instant any one of them is
-/// applicable. A single-op map here once silently kept just one arbitrary
-/// disjunct — a quiet bug that made the tail forgo preferences that were
-/// actually satisfied, on `imply`/`exists` phis.
+/// `P3COLLECT-i` op ids per preference index (ascending) — the shared scan
+/// behind the satisfaction guidance, the deadline guidance, the phase tail,
+/// and the closure cost. A preference whose phi's DNF has several disjuncts
+/// grounds to SEVERAL ops all named `P3COLLECT-i` — one per disjunct — so the
+/// value is a Vec: phi holds iff ANY of them is applicable. (A single-op map
+/// here once silently kept an arbitrary disjunct, which would make the tail
+/// forgo satisfied preferences on `imply`/`exists` phis.)
 fn collect_ops(task: &PackedTask) -> std::collections::HashMap<usize, Vec<usize>> {
     let mut collect_op: std::collections::HashMap<usize, Vec<usize>> =
         std::collections::HashMap::new();
@@ -2755,20 +3910,18 @@ fn collect_ops(task: &PackedTask) -> std::collections::HashMap<usize, Vec<usize>
     collect_op
 }
 
-/// Op ids for the deterministic post-search phase tail — the closing
-/// ceremony: `P3END` freezes the state, then each preference gets settled
-/// in fixed order, its first applicable `P3COLLECT-i` disjunct if phi
-/// holds (paid for free), `P3FORGO-i` if it doesn't (pays the weight).
-/// Exact, not a guess — once `P3END` fires, the state is locked and each
-/// preference's collected fact stands alone, so collect-iff-applicable is
-/// the provably optimal closure of whatever state the search actually
-/// landed in. Used by the default closure-metric optimizer and the
-/// partitioned-ESPC composition. `None` only when the compile carries no
-/// `P3END` at all — meaning this was never a preference task.
+/// Op ids for the deterministic post-search **phase tail**: `P3END` freezes the
+/// state, then each preference is closed in fixed order — its first applicable
+/// `P3COLLECT-i` disjunct op when phi holds (free), else `P3FORGO-i` (pays the
+/// weight). Exact, not heuristic: after `P3END` the state is frozen and each
+/// preference's collected fact is independent, so collect-iff-applicable is the
+/// optimal closure of whatever final state the search reached. Used by the
+/// default closure-metric optimizer and the partitioned-ESPC composition.
+/// `None` only when the compile has no `P3END` (not a preference task).
 pub struct PhaseTail {
     pub end_op: usize,
-    /// `(collect_ops [one per phi disjunct, empty means always-forgo],
-    /// forgo_op)` — one line per preference, kept in preference order.
+    /// `(collect_ops [one per phi disjunct, possibly empty = always-forgo],
+    /// forgo_op)` per preference, in preference order.
     pub prefs: Vec<(Vec<usize>, usize)>,
 }
 
@@ -2782,12 +3935,11 @@ pub(crate) fn build_phase_tail(task: &PackedTask, forgos: &[(usize, f64)]) -> Op
     Some(PhaseTail { end_op, prefs })
 }
 
-/// Build the exact closure-cost table ([`ClosureCost`]) off the compiled
-/// `P3COLLECT-i` ops — one DNF disjunct per collect op, its positive
-/// precondition stripped of the `P3*` control facts, its numeric
-/// precondition left in, weighted by the preference's forgo cost.
-/// Zero-weight preferences never make the table — forgoing them costs
-/// nothing, so they can't move the metric either way.
+/// Build the exact closure-cost table ([`ClosureCost`]) from the compiled
+/// `P3COLLECT-i` ops: one DNF disjunct per collect op (its positive
+/// precondition minus the `P3*` control facts, plus its numeric precondition),
+/// weighted by the preference's forgo cost. Zero-weight preferences are
+/// omitted — forgoing them is free, so they never contribute to the metric.
 pub(crate) fn build_closure_cost(task: &PackedTask, forgos: &[(usize, f64)]) -> ClosureCost {
     let mut collect = collect_ops(task);
     let mut prefs = Vec::new();
@@ -2819,14 +3971,12 @@ pub(crate) fn build_closure_cost(task: &PackedTask, forgos: &[(usize, f64)]) -> 
     ClosureCost { prefs }
 }
 
-/// Close the books on `state` — run the exact phase tail: `P3END` freezes
-/// the planning phase, then each preference in fixed order takes its
-/// first applicable `P3COLLECT-i` disjunct if there is one, free, else
-/// `P3FORGO-i`, which pays the weight. Returns the tail ops and walks
-/// `state` through every one of them. `None` the moment an op turns out
-/// inapplicable — a searched plan that already fired `P3END`, say —
-/// and callers treat that as an invalid composition and fall back rather
-/// than risk corrupting the plan.
+/// Close the preference bookkeeping on `state` with the exact phase tail: apply
+/// `P3END` (freezing the planning phase), then per preference in fixed order the
+/// first applicable `P3COLLECT-i` disjunct (free) else `P3FORGO-i` (pays the
+/// weight). Returns the tail ops and advances `state` through them. `None` when
+/// an op is inapplicable (e.g. a searched plan already fired `P3END`) — callers
+/// treat the composition as invalid and fall back, so this can't corrupt a plan.
 pub(crate) fn apply_tail(
     task: &PackedTask,
     state: &mut crate::packed::State,
@@ -2853,16 +4003,14 @@ pub(crate) fn apply_tail(
     Some(ops)
 }
 
-/// Build the partitioned-ESPC subproblems — increment 2, see
-/// `crate::espc`: interaction components drawn over the real goal, since
-/// the compiled `P3*` bookkeeping goals get closed by the phase tail
-/// instead. The detected renewable resource variables — openstacks'
-/// `stacks-avail` chain — stay off the wiring entirely; that shared
-/// coupling gets priced by the λ schedule as a global constraint, never
-/// solved inside any single subproblem. `None`, falling back to the
-/// monolithic loop, when the compile shape doesn't fit: no phase tail,
-/// numeric goals in the mix, no real positive goals, or fewer than 2
-/// components to work with.
+/// Build the partitioned-ESPC subproblems ("increment 2", see `crate::espc`):
+/// interaction components over the REAL goal (the compiled `P3*` bookkeeping
+/// goals are closed by the phase tail instead), with the detected renewable
+/// resource variables (openstacks' `stacks-avail` chain) excluded from edge
+/// formation — that shared coupling is priced by the λ schedule as a global
+/// constraint, not solved inside any one subproblem. `None` (→ monolithic loop)
+/// when the compile shape is unsupported: no phase tail, numeric goals present,
+/// no real positive goals, or fewer than 2 components.
 fn build_espc_partition(
     task: &PackedTask,
     forgos: &[(usize, f64)],
@@ -2932,10 +4080,8 @@ fn build_espc_partition(
     let mut assoc: crate::hash::FxHashMap<u32, Vec<u32>> = crate::hash::FxHashMap::default();
     for &g in &real_goals {
         let mut ds: Vec<u32> = task
-            .add_by_fact
-            .slice(g as usize)
-            .iter()
-            .flat_map(|&oi| task.pre_pos.slice(oi as usize))
+            .achievers(g as usize)
+            .flat_map(|oi| task.pre_pos.slice(oi as usize))
             .filter_map(|p| by_cond.get(p))
             .flatten()
             .copied()
@@ -2958,20 +4104,17 @@ fn build_espc_partition(
     Some(crate::espc::EspcPartition { comps, tail, assoc })
 }
 
-/// Build the metric satisfaction guidance — for each preference, its full
-/// phi in DNF ([`PrefPhi`], one disjunct per `P3COLLECT-i` op, so
-/// `imply`/`exists` preferences steer correctly) and a heap penalty scaled
-/// off its forgo weight. Two exclusions keep the gradient honest, not
-/// self-deceiving:
-/// - phi that's unachievable — no collect ops at all — or trivially true;
-///   a constant penalty can't order anything, so don't pretend it does;
-/// - phi already satisfied at the initial state (unless
-///   `FF_PREF_BARRIER=1`) — penalizing its transient dips throws up a
-///   wall in front of every trajectory that would otherwise improve
-///   things (tpp's weight-16 `p4A` has to dip during any real delivery
-///   run). The real protection lives downstream, in the exact closure
-///   acceptance on the final state. Guidance pulls toward what hasn't
-///   been earned yet — it doesn't punish passing through.
+/// Build the metric satisfaction guidance: for each preference, its full phi
+/// in DNF ([`PrefPhi`], one disjunct per `P3COLLECT-i` op — so `imply`/`exists`
+/// preferences guide correctly) and a heap penalty scaled from its forgo
+/// weight. Two exclusions keep the gradient honest:
+/// - phi unachievable (no collect ops) or trivially true — a constant penalty
+///   can't order anything;
+/// - phi already satisfied in the INITIAL state (unless `FF_PREF_BARRIER=1`) —
+///   penalizing its transient dips erects a wall in front of every improving
+///   trajectory (tpp: the weight-16 `p4A` must dip during any real delivery),
+///   while its real protection is the exact closure acceptance on the FINAL
+///   state. Guidance should pull toward the not-yet-earned, not punish transit.
 fn build_sat_guidance(task: &PackedTask, forgos: &[(usize, f64)]) -> SatGuidance {
     let mut collect_op = collect_ops(task);
     let init = task.initial();
@@ -3033,17 +4176,15 @@ fn build_sat_guidance(task: &PackedTask, forgos: &[(usize, f64)]) -> SatGuidance
     }
 }
 
-/// Build ESPC make-deadline guidance (see [`SatGuidance::deadline`]). For
-/// each preference deliverable fact `D` — pulled from every `P3COLLECT-i`
-/// `phi`, same extraction [`build_sat_guidance`] runs — find the op whose
-/// conditional effect adds `D`, and that op's one unconditional add `M`:
-/// the once-only trigger, `(made p)` for instance, that can fire at most
-/// once because the op demands its own trigger be absent first. Emits
-/// `(M, D, value)`, `value` being the summed weight of every preference
-/// that needs `D` — so a deliverable shared across the weight-1/2/4 chain
-/// gets valued highest of all. Comes back empty on domains that lack this
-/// conditional-achievement shape entirely (inert, not broken), and always
-/// in a deterministic order — never at the mercy of hashmap iteration.
+/// Build ESPC make-deadline guidance (see [`SatGuidance::deadline`]). For each
+/// preference deliverable fact `D` (extracted from each `P3COLLECT-i` `phi`, as in
+/// [`build_sat_guidance`]), locate the op whose CONDITIONAL effect adds `D` and that
+/// op's unique unconditional add `M` — the once-only "trigger" (e.g. `(made p)`),
+/// which fires at most once because the op requires its own trigger absent. Emit
+/// `(M, D, value)` where `value` is the summed weight of the preferences that
+/// require `D`, so a deliverable shared by the weight-1/2/4 chain is valued highest.
+/// Returns empty on domains without this conditional-achievement structure (⇒ inert),
+/// in a deterministic, hashmap-iteration-independent order.
 fn build_deadline_guidance(task: &PackedTask, forgos: &[(usize, f64)]) -> Vec<(u32, u32, i64)> {
     use std::collections::{HashMap, HashSet};
     // P3COLLECT-i op per preference index (mirrors build_sat_guidance).
@@ -3121,11 +4262,10 @@ fn build_deadline_guidance(task: &PackedTask, forgos: &[(usize, f64)]) -> Vec<(u
 
 #[cfg(test)]
 mod monitor_pairs {
-    //! 0.8 Phase 3 (docs/roadmap-0.8.md): the shared monitor block must
-    //! never feed ESPC's deadline-pair detection. Monitor bits are
-    //! artifacts, not once-only achievement structure — pairing them let
-    //! ESPC engage on monitor-widened tasks, and it OOM'd there (storage
-    //! qualpref p05–p08).
+    //! 0.8 Phase 3 (docs/roadmap-0.8.md): the shared monitor block must not
+    //! feed ESPC's deadline-pair detection — monitor bits are artifacts, not
+    //! once-only achievement structure, and pairing them engaged ESPC on
+    //! monitor-widened tasks it then OOM'd on (storage qualpref p05–p08).
 
     #[test]
     fn shared_monitor_adds_emit_no_deadline_pairs() {

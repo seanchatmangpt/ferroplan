@@ -853,6 +853,554 @@
      "total": 108
     }
    }
+  },
+  {
+   "version": "0.28.0",
+   "released": "2026-09-28",
+   "measured_on": "m5-air",
+   "measured_at": "2026-09-26",
+   "note": "cut28 swept by the crucible: 8,444 of 8,444 banked in 18 passes; rows the box decided re-measured (recheck28.py)",
+   "tracks": {
+    "propositional": {
+     "solved": 384,
+     "total": 450
+    },
+    "time": {
+     "solved": 126,
+     "total": 130
+    },
+    "metric-time": {
+     "solved": 105,
+     "total": 200
+    },
+    "constraints": {
+     "solved": 28,
+     "total": 120
+    },
+    "seq-sat": {
+     "solved": 538,
+     "total": 580
+    },
+    "tempo-sat": {
+     "solved": 509,
+     "total": 630
+    },
+    "net-benefit": {
+     "solved": 270,
+     "total": 270
+    },
+    "seq-mco t2": {
+     "solved": 249,
+     "total": 280
+    },
+    "seq-mco t4": {
+     "solved": 253,
+     "total": 280
+    },
+    "seq-mco t8": {
+     "solved": 253,
+     "total": 280
+    },
+    "2014 seq-sat": {
+     "solved": 173,
+     "total": 280
+    },
+    "2014 seq-agile": {
+     "solved": 172,
+     "total": 280
+    },
+    "2014 tempo-sat": {
+     "solved": 122,
+     "total": 200
+    },
+    "2014 seq-mco t4": {
+     "solved": 178,
+     "total": 280
+    },
+    "2018 seq-sat": {
+     "solved": 97,
+     "total": 240
+    },
+    "2023 classical": {
+     "solved": 52,
+     "total": 140
+    },
+    "2023 numeric": {
+     "solved": 262,
+     "total": 400
+    },
+    "2026 numeric (first board)": {
+     "solved": 223,
+     "total": 320
+    },
+    "2023 agile ENTRY (300s)": {
+     "solved": 66,
+     "total": 140
+    },
+    "seq-opt": {
+     "solved": 296,
+     "total": 550
+    },
+    "2014 seq-opt": {
+     "solved": 82,
+     "total": 256
+    },
+    "2026 numeric-opt": {
+     "solved": 22,
+     "total": 60
+    },
+    "2014 seq-mco t2": {
+     "solved": 175,
+     "total": 280
+    },
+    "2014 seq-mco t8": {
+     "solved": 179,
+     "total": 280
+    },
+    "2018 seq-opt": {
+     "solved": 94,
+     "total": 240
+    },
+    "2023 seq-sat": {
+     "solved": 53,
+     "total": 140
+    },
+    "2023 seq-opt": {
+     "solved": 33,
+     "total": 140
+    },
+    "2023 numeric-opt": {
+     "solved": 81,
+     "total": 400
+    },
+    "2026 numeric-opt FULL": {
+     "solved": 81,
+     "total": 260
+    },
+    "simple-preferences (full corpus)": {
+     "solved": 130,
+     "total": 130
+    },
+    "qualitative-preferences (full corpus)": {
+     "solved": 100,
+     "total": 100
+    },
+    "complex-preferences (full corpus)": {
+     "solved": 80,
+     "total": 108
+    }
+   }
+  },
+  {
+   "version": "0.29.0",
+   "released": "2026-10-15",
+   "measured_on": "m5-air",
+   "measured_at": "2026-10-15",
+   "note": "",
+   "tracks": {
+    "propositional": {
+     "solved": 386,
+     "total": 450
+    },
+    "time": {
+     "solved": 126,
+     "total": 130
+    },
+    "metric-time": {
+     "solved": 119,
+     "total": 200
+    },
+    "constraints": {
+     "solved": 28,
+     "total": 120
+    },
+    "seq-sat": {
+     "solved": 543,
+     "total": 580
+    },
+    "tempo-sat": {
+     "solved": 512,
+     "total": 630
+    },
+    "net-benefit": {
+     "solved": 270,
+     "total": 270
+    },
+    "seq-mco t2": {
+     "solved": 249,
+     "total": 280
+    },
+    "seq-mco t4": {
+     "solved": 253,
+     "total": 280
+    },
+    "seq-mco t8": {
+     "solved": 255,
+     "total": 280
+    },
+    "2014 seq-sat": {
+     "solved": 180,
+     "total": 280
+    },
+    "2014 seq-agile": {
+     "solved": 174,
+     "total": 280
+    },
+    "2014 tempo-sat": {
+     "solved": 124,
+     "total": 200
+    },
+    "2014 seq-mco t4": {
+     "solved": 184,
+     "total": 280
+    },
+    "2018 seq-sat": {
+     "solved": 99,
+     "total": 240
+    },
+    "2023 classical": {
+     "solved": 52,
+     "total": 140
+    },
+    "2023 numeric": {
+     "solved": 289,
+     "total": 400
+    },
+    "2026 numeric (first board)": {
+     "solved": 224,
+     "total": 320
+    },
+    "2023 agile ENTRY (300s)": {
+     "solved": 67,
+     "total": 140
+    },
+    "seq-opt": {
+     "solved": 297,
+     "total": 550
+    },
+    "2014 seq-opt": {
+     "solved": 82,
+     "total": 256
+    },
+    "2026 numeric-opt": {
+     "solved": 23,
+     "total": 60
+    },
+    "2014 seq-mco t2": {
+     "solved": 181,
+     "total": 280
+    },
+    "2014 seq-mco t8": {
+     "solved": 186,
+     "total": 280
+    },
+    "2018 seq-opt": {
+     "solved": 94,
+     "total": 240
+    },
+    "2023 seq-sat": {
+     "solved": 52,
+     "total": 140
+    },
+    "2023 seq-opt": {
+     "solved": 33,
+     "total": 140
+    },
+    "2023 numeric-opt": {
+     "solved": 82,
+     "total": 400
+    },
+    "2026 numeric-opt FULL": {
+     "solved": 80,
+     "total": 260
+    },
+    "simple-preferences (full corpus)": {
+     "solved": 130,
+     "total": 130
+    },
+    "qualitative-preferences (full corpus)": {
+     "solved": 100,
+     "total": 100
+    },
+    "complex-preferences (full corpus)": {
+     "solved": 81,
+     "total": 108
+    }
+   }
+  },
+  {
+   "version": "0.30.0",
+   "released": "2026-10-29",
+   "measured_on": "m5-air",
+   "measured_at": "2026-10-29",
+   "note": "",
+   "tracks": {
+    "propositional": {
+     "solved": 386,
+     "total": 450
+    },
+    "time": {
+     "solved": 126,
+     "total": 130
+    },
+    "metric-time": {
+     "solved": 119,
+     "total": 200
+    },
+    "constraints": {
+     "solved": 28,
+     "total": 120
+    },
+    "seq-sat": {
+     "solved": 543,
+     "total": 580
+    },
+    "tempo-sat": {
+     "solved": 511,
+     "total": 630
+    },
+    "net-benefit": {
+     "solved": 270,
+     "total": 270
+    },
+    "seq-mco t2": {
+     "solved": 249,
+     "total": 280
+    },
+    "seq-mco t4": {
+     "solved": 253,
+     "total": 280
+    },
+    "seq-mco t8": {
+     "solved": 257,
+     "total": 280
+    },
+    "2014 seq-sat": {
+     "solved": 180,
+     "total": 280
+    },
+    "2014 seq-agile": {
+     "solved": 175,
+     "total": 280
+    },
+    "2014 tempo-sat": {
+     "solved": 124,
+     "total": 200
+    },
+    "2014 seq-mco t4": {
+     "solved": 185,
+     "total": 280
+    },
+    "2018 seq-sat": {
+     "solved": 98,
+     "total": 240
+    },
+    "2023 classical": {
+     "solved": 52,
+     "total": 140
+    },
+    "2023 numeric": {
+     "solved": 287,
+     "total": 400
+    },
+    "2026 numeric (first board)": {
+     "solved": 234,
+     "total": 320
+    },
+    "2023 agile ENTRY (300s)": {
+     "solved": 67,
+     "total": 140
+    },
+    "seq-opt": {
+     "solved": 297,
+     "total": 550
+    },
+    "2014 seq-opt": {
+     "solved": 82,
+     "total": 256
+    },
+    "2026 numeric-opt": {
+     "solved": 23,
+     "total": 60
+    },
+    "2014 seq-mco t2": {
+     "solved": 183,
+     "total": 280
+    },
+    "2014 seq-mco t8": {
+     "solved": 186,
+     "total": 280
+    },
+    "2018 seq-opt": {
+     "solved": 94,
+     "total": 240
+    },
+    "2023 seq-sat": {
+     "solved": 52,
+     "total": 140
+    },
+    "2023 seq-opt": {
+     "solved": 33,
+     "total": 140
+    },
+    "2023 numeric-opt": {
+     "solved": 83,
+     "total": 400
+    },
+    "2026 numeric-opt FULL": {
+     "solved": 82,
+     "total": 260
+    },
+    "simple-preferences (full corpus)": {
+     "solved": 130,
+     "total": 130
+    },
+    "qualitative-preferences (full corpus)": {
+     "solved": 100,
+     "total": 100
+    },
+    "complex-preferences (full corpus)": {
+     "solved": 79,
+     "total": 108
+    }
+   }
+  },
+  {
+   "version": "0.31.0",
+   "released": "2026-12-01",
+   "measured_on": "m5-air",
+   "measured_at": "2026-12-01",
+   "note": "",
+   "tracks": {
+    "propositional": {
+     "solved": 403,
+     "total": 450
+    },
+    "time": {
+     "solved": 128,
+     "total": 130
+    },
+    "metric-time": {
+     "solved": 120,
+     "total": 200
+    },
+    "constraints": {
+     "solved": 28,
+     "total": 120
+    },
+    "seq-sat": {
+     "solved": 548,
+     "total": 580
+    },
+    "tempo-sat": {
+     "solved": 513,
+     "total": 630
+    },
+    "net-benefit": {
+     "solved": 270,
+     "total": 270
+    },
+    "seq-mco t2": {
+     "solved": 248,
+     "total": 280
+    },
+    "seq-mco t4": {
+     "solved": 263,
+     "total": 280
+    },
+    "seq-mco t8": {
+     "solved": 263,
+     "total": 280
+    },
+    "2014 seq-sat": {
+     "solved": 191,
+     "total": 280
+    },
+    "2014 seq-agile": {
+     "solved": 188,
+     "total": 280
+    },
+    "2014 tempo-sat": {
+     "solved": 129,
+     "total": 200
+    },
+    "2014 seq-mco t4": {
+     "solved": 206,
+     "total": 280
+    },
+    "2018 seq-sat": {
+     "solved": 113,
+     "total": 240
+    },
+    "2023 classical": {
+     "solved": 48,
+     "total": 140
+    },
+    "2023 numeric": {
+     "solved": 290,
+     "total": 400
+    },
+    "2026 numeric (first board)": {
+     "solved": 236,
+     "total": 320
+    },
+    "2023 agile ENTRY (300s)": {
+     "solved": 64,
+     "total": 140
+    },
+    "seq-opt": {
+     "solved": 292,
+     "total": 550
+    },
+    "2014 seq-opt": {
+     "solved": 82,
+     "total": 256
+    },
+    "2026 numeric-opt": {
+     "solved": 22,
+     "total": 60
+    },
+    "2014 seq-mco t2": {
+     "solved": 190,
+     "total": 280
+    },
+    "2014 seq-mco t8": {
+     "solved": 201,
+     "total": 280
+    },
+    "2018 seq-opt": {
+     "solved": 92,
+     "total": 240
+    },
+    "2023 seq-sat": {
+     "solved": 48,
+     "total": 140
+    },
+    "2023 seq-opt": {
+     "solved": 33,
+     "total": 140
+    },
+    "2023 numeric-opt": {
+     "solved": 82,
+     "total": 400
+    },
+    "2026 numeric-opt FULL": {
+     "solved": 82,
+     "total": 260
+    },
+    "simple-preferences (full corpus)": {
+     "solved": 130,
+     "total": 130
+    },
+    "qualitative-preferences (full corpus)": {
+     "solved": 100,
+     "total": 100
+    },
+    "complex-preferences (full corpus)": {
+     "solved": 95,
+     "total": 108
+    }
+   }
   }
  ]
 }

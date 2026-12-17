@@ -4,10 +4,10 @@ timeout 60s/instance, jobs 2, mode auto. Plans externally validated with VAL. ST
 
 | variant | coverage | summed cost | solve time | val |
 |---|---|---|---|---|
-| ipc-2006/openstacks-preferences-qualitative | 18/20 | 4510 | 964.0s | 18/18 |
-| ipc-2006/rovers-preferences-qualitative | 7/20 | 847 | 333.3s | 7/7 |
-| ipc-2006/storage-preferences-qualitative | 13/20 | 5165 | 598.2s | 2/2 |
-| ipc-2006/tpp-preferences-qualitative | 8/20 | 469 | 285.2s | 8/8 |
-| ipc-2006/trucks-preferences-qualitative | 5/20 | 5 | 155.9s | 5/5 |
+| ipc-2006/openstacks-preferences-qualitative | 20/20 | 7523 | 1077.8s | 20/20 |
+| ipc-2006/rovers-preferences-qualitative | 20/20 | 60940 | 1067.3s | 20/20 |
+| ipc-2006/storage-preferences-qualitative | 20/20 | 22235 | 942.5s | 11/11 |
+| ipc-2006/tpp-preferences-qualitative | 20/20 | 11671 | 965.6s | 20/20 |
+| ipc-2006/trucks-preferences-qualitative | 20/20 | 913 | 1015.5s | 20/20 |
 
-total coverage: **51/100**
+total coverage: **100/100**

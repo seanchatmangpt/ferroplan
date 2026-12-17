@@ -1,9 +1,9 @@
 # GUI (`ferroplan-bevy`)
 
-Text goes in, a world comes out. `ferroplan-bevy` is a [Bevy](https://bevyengine.org/)
-app that renders a PDDL domain + problem into something you can *see*: a
-force-directed graph of the problem, an animated plan, a Blockly-style block
-editor for both problem and domain.
+`ferroplan-bevy` is a [Bevy](https://bevyengine.org/) app that turns a PDDL
+domain + problem into something you can *see*: a graph of the
+problem, an animated plan, and a Blockly-style block editor for both the problem
+and the domain.
 
 ```sh
 cargo run -p ferroplan-bevy                       # start empty, load via the editor
@@ -12,11 +12,11 @@ cargo run -p ferroplan-bevy domain.pddl problem.pddl
 
 ## Visualize a domain + problem as a graph
 
-Static objects surface as **nodes**, force-laid, per-type icons — a circle for
-`location`, a square for the mobile `package`/`truck` types. Static binary
-predicates (`road`, say) draw as **edges**. State sits *on* the graph: a
-package rests on the node it's `at`. Right-drag pans, scroll zooms, click
-inspects a node, drag repositions it.
+Static objects become **nodes**, laid out evenly on a circle, with per-type
+icons (a circle for `location`, a square for the mobile `package`/`truck` types);
+static binary predicates (e.g. `road`) become **edges**. The current state is
+drawn *on* the graph — a package sits on the node it's `at`. Right-drag pans,
+scroll zooms, click inspects a node, and you can drag a node to reposition it.
 
 ![A delivery problem as a typed graph: location nodes (circles) joined by `road` edges, with package/truck mobiles (squares) sitting on the node they're currently at.](images/graph.png)
 *The problem as a typed graph — locations are circles, mobiles are squares, `road` predicates are edges. The side panel shows the inspected object and the goal.*

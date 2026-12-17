@@ -127,6 +127,23 @@ fi
 echo "==> Releasing ferroplan ${VERSION} (tag ${TAG})"
 
 echo "==> Pre-flight (scoped to the published crates — does NOT build ferroplan-bevy)"
+# The crates.io token expires (90 days by default). The first publish of
+# 0.28.0 got to `cargo publish` -- after the whole pre-flight -- and failed
+# 403 on a token minted 92 days earlier. Ask before spending the minutes.
+CRED="${CARGO_HOME:-$HOME/.cargo}/credentials.toml"
+if [[ "$DRY_RUN" != 1 ]]; then
+  if [[ ! -f "$CRED" ]] || ! grep -q '^token' "$CRED"; then
+    echo "!! no crates.io token in $CRED -- run \`cargo login\` first" >&2; exit 1
+  fi
+  age_days=$(( ( $(date +%s) - $(stat -f %m "$CRED" 2>/dev/null || stat -c %Y "$CRED") ) / 86400 ))
+  if (( age_days >= 80 )); then
+    echo "!! the crates.io token in $CRED is ${age_days} days old; the default expiry is 90." >&2
+    echo "   Mint a new one at https://crates.io/settings/tokens and \`cargo login\` before publishing." >&2
+    if [[ "$ASSUME_YES" != 1 ]]; then
+      read -r -p "   Continue anyway? [y/N] " go; [[ "$go" == y* ]] || exit 1
+    fi
+  fi
+fi
 cargo fmt --all --check
 # Scope clippy to the crates we publish; a bare `--all-targets` would compile the
 # whole workspace, including the Bevy GUI (minutes of build for nothing — the library
@@ -139,6 +156,16 @@ if [[ "${RUN_HEAVY:-0}" == 1 ]]; then
   cargo test --release -p ferroplan -p ferroplan-cli --no-fail-fast -- --include-ignored
 else
   cargo test -p ferroplan -p ferroplan-cli -p ferroplan-mcp --no-fail-fast
+fi
+# The Python wheel (RELEASING.md: part of the pre-flight since 0.14; 0.31.0's
+# publish ran without it and it was built by hand after). Built, not uploaded.
+if command -v maturin >/dev/null 2>&1; then
+  maturin build --release -m crates/ferroplan-py/Cargo.toml
+elif command -v uvx >/dev/null 2>&1; then
+  uvx maturin build --release -m crates/ferroplan-py/Cargo.toml
+else
+  echo "!! no maturin (pip install maturin, or install uv): the wheel build is part of the pre-flight." >&2
+  exit 1
 fi
 # ferroplan-sat has no unpublished path deps of its own, so it packages AND
 # dry-run-publishes cleanly standalone — a real check. ferroplan CANNOT: both

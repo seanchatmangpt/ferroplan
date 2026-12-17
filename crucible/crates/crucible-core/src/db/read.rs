@@ -374,6 +374,43 @@ impl Reader {
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
+    /// Every done attempt of every instance on one board under one engine,
+    /// oldest attempt first within each instance (0.29 Phase 0.2). What the
+    /// estimators in `crucible compare` are computed from -- all of N, not the
+    /// banked attempt alone.
+    pub fn attempts_by_board(
+        &self,
+        board_id: i64,
+        engine_id: i64,
+    ) -> Result<Vec<CellAttempt>, DbError> {
+        let mut st = self.conn.prepare(
+            // A plan VAL REJECTED is not a solve (the 0.31 cut): the boards and
+            // `Referee::is_solved` have always dropped such a row, and this
+            // query did not -- `compare` read 5,724 where the standings read
+            // 5,722, two tidybot plans the referee had refused. `val IS NULL`
+            // is validation UNAVAILABLE and counts, as everywhere else.
+            "SELECT r.instance_id, v.name, i.label, r.attempt,
+                    (r.solved != 0 AND (r.val IS NULL OR r.val = 1)), r.banked, r.timing_quality
+               FROM run r
+               JOIN instance i ON i.id = r.instance_id
+               JOIN variant  v ON v.id = i.variant_id
+              WHERE r.board_id = ?1 AND r.engine_id = ?2 AND r.state = 'done'
+              ORDER BY r.instance_id, r.attempt, r.id",
+        )?;
+        let rows = st.query_map(params![board_id, engine_id], |r| {
+            Ok(CellAttempt {
+                instance_id: r.get(0)?,
+                variant: r.get(1)?,
+                label: r.get(2)?,
+                attempt: r.get::<_, i64>(3)? as u32,
+                solved: r.get::<_, i64>(4)? != 0,
+                banked: r.get::<_, i64>(5)? != 0,
+                timing: r.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
     /// The live watcher's samples across a span, oldest first.
     pub fn samples_between(&self, start_ts: f64, end_ts: f64) -> Result<Vec<SamplePoint>, DbError> {
         let mut st = self.conn.prepare(
@@ -465,12 +502,20 @@ impl Reader {
         window: usize,
         pct: f64,
     ) -> Result<Option<f64>, DbError> {
+        // A reading stamped beside foreign load (0.30 Phase 0.3) is not a
+        // reading of this box's line: left out, so a lenient night cannot
+        // raise the next sweep's baseline. Unstamped (NULL) rows predate
+        // the column and are kept.
         let mut st = self.conn.prepare(
             "SELECT secs FROM canary WHERE label = ?1 AND solo = 1
+              AND (foreign_pcpu IS NULL OR foreign_pcpu < ?3)
               ORDER BY at DESC LIMIT ?2",
         )?;
         let mut secs: Vec<f64> = st
-            .query_map(params![label, window as i64], |r| r.get(0))?
+            .query_map(
+                params![label, window as i64, crate::monitor::SAMPLE_CLEAN_PCPU],
+                |r| r.get(0),
+            )?
             .collect::<Result<Vec<_>, _>>()?;
         if secs.is_empty() {
             return Ok(None);
@@ -478,6 +523,26 @@ impl Reader {
         secs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         let idx = ((secs.len() - 1) as f64 * pct.clamp(0.0, 1.0)).round() as usize;
         Ok(Some(secs[idx]))
+    }
+
+    /// The most recent `window` canary readings taken at exactly `width` of
+    /// our own planners (v10), newest first. The per-width line
+    /// (`sweep::canary_factor`) is a percentile of these; empty before the
+    /// box has read at that width, and the solo baseline then stands in.
+    pub fn canary_at_width(
+        &self,
+        label: &str,
+        width: u32,
+        window: usize,
+    ) -> Result<Vec<f64>, DbError> {
+        let mut st = self.conn.prepare(
+            "SELECT secs FROM canary WHERE label = ?1 AND width = ?2
+              ORDER BY at DESC LIMIT ?3",
+        )?;
+        let secs: Vec<f64> = st
+            .query_map(params![label, width as i64, window as i64], |r| r.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(secs)
     }
 
     /// How many SOLO done attempts (no neighbours) this instance already has

@@ -241,7 +241,11 @@ fn duration_reads_assigned(e: &Expr, assigned: &HashSet<&Sym>) -> bool {
 
 pub fn compile(domain: &Domain, problem: &Problem) -> TemporalCompiled {
     let mut d = domain.clone();
+    let mut p = problem.clone();
     let mut snaps = Vec::new();
+    // Lazily built: only an action whose end-side `?duration` reads a
+    // dynamic fluent needs the object table (below).
+    let mut objs: Option<HashMap<Sym, Vec<Sym>>> = None;
 
     for da in &domain.durative_actions {
         let running = format!("RUNNING-{}", da.name);
@@ -254,7 +258,7 @@ pub fn compile(domain: &Domain, problem: &Problem) -> TemporalCompiled {
             .collect();
         let run_types: Vec<Sym> = da.params.iter().map(|(_, t)| t.clone()).collect();
 
-        d.predicates.push((running.clone(), run_types));
+        d.predicates.push((running.clone(), run_types.clone()));
         let invariant = pick_conditions(da, TimeSpec::All);
 
         // PDDL2.1 `?duration` inside conditions/effects: substitute the
@@ -274,13 +278,36 @@ pub fn compile(domain: &Domain, problem: &Problem) -> TemporalCompiled {
         };
         let start_uses = uses_dur(&start_cond0, &start_effs0);
         let end_uses = uses_dur(&end_cond0, &end_effs0) || formula_has_duration(&invariant);
+        // The END side's `?duration`, when the duration reads a fluent some
+        // action assigns (0.29 Lane 2): rovers' `recharge` lasts
+        // `(/ (- 80 (energy ?x)) (recharge-rate ?x))` and pays
+        // `(* ?duration (recharge-rate ?x))` at its end -- the whole of the
+        // IPC-5 rovers metric-time board recharges this way, and until 0.29
+        // every such action was SKIPPED by this compile ("never compiled
+        // wrong"), so the decision-epoch search could never recharge at all
+        // and the compression rung's plans, which do, failed the validator
+        // by the name of an action it never had. PDDL2.1 fixes `?duration`
+        // when the action STARTS, so that is what the compile does: a hidden
+        // fluent `(DUR-<action> ?params)`, defined 0 at init for every
+        // binding, is ASSIGNED the duration expression by the start snap
+        // (exact: the start state is the one the duration is fixed in) and
+        // stands in for `?duration` on the end side and in the invariant.
+        let mut dur_fluent: Option<Expr> = None;
         let dur_expr = if start_uses || end_uses {
             match da.duration.chosen() {
                 Some(e) if !expr_has_duration(e) => {
                     if end_uses {
                         let assigned: HashSet<&Sym> = assigned_fluent_names(domain);
                         if duration_reads_assigned(e, &assigned) {
-                            continue; // end-side `?duration` over a dynamic read: unsupported
+                            let fname = format!("DUR-{}", da.name);
+                            d.functions.push((fname.clone(), run_types.clone()));
+                            let table = objs.get_or_insert_with(|| {
+                                crate::ground::objects_by_type(domain, problem)
+                            });
+                            for b in bindings_of(&da.params, table) {
+                                p.init_fluents.push(((fname.clone(), b), 0.0));
+                            }
+                            dur_fluent = Some(Expr::Fluent(fname, run_args.clone()));
                         }
                     }
                     Some(e.clone())
@@ -290,6 +317,10 @@ pub fn compile(domain: &Domain, problem: &Problem) -> TemporalCompiled {
         } else {
             None
         };
+        // At START `?duration` is the expression itself; at END (and across
+        // the interval) it is the value fixed at start -- the hidden fluent
+        // where one exists, the expression where the read is static.
+        let end_dur = dur_fluent.clone().or_else(|| dur_expr.clone());
         let subst_f = |f: &Formula| match &dur_expr {
             Some(dexp) => formula_map_exprs(f, &|e| expr_subst_duration(e, dexp)),
             None => f.clone(),
@@ -298,7 +329,16 @@ pub fn compile(domain: &Domain, problem: &Problem) -> TemporalCompiled {
             Some(dexp) => effect_map_exprs(eff, &|e| expr_subst_duration(e, dexp)),
             None => eff.clone(),
         };
-        let invariant = subst_f(&invariant);
+        let subst_f_end = |f: &Formula| match &end_dur {
+            Some(dexp) => formula_map_exprs(f, &|e| expr_subst_duration(e, dexp)),
+            None => f.clone(),
+        };
+        let subst_e_end = |eff: &Effect| match &end_dur {
+            Some(dexp) => effect_map_exprs(eff, &|e| expr_subst_duration(e, dexp)),
+            None => eff.clone(),
+        };
+        let invariant_start = subst_f(&invariant);
+        let invariant = subst_f_end(&invariant);
 
         // start snap: (at-start conditions + invariant) -> at-start effects + token.
         // The invariant is also checked at both endpoints. Endpoint checks alone
@@ -307,8 +347,16 @@ pub fn compile(domain: &Domain, problem: &Problem) -> TemporalCompiled {
         // transition guard ([`InvMap`], `inv_ok`) closes that for conjunctive
         // propositional invariants (0.14) and numeric comparison conjuncts
         // (0.15, fuel-gap fixture — only actual true→false flips block).
-        let start_pre = and_formulas(vec![subst_f(&start_cond0), invariant.clone()]);
+        let start_pre = and_formulas(vec![subst_f(&start_cond0), invariant_start]);
         let mut start_eff: Vec<Effect> = start_effs0.iter().map(&subst_e).collect();
+        if let (Some(Expr::Fluent(fname, _)), Some(dexp)) = (&dur_fluent, &dur_expr) {
+            start_eff.push(Effect::Num(
+                AssignOp::Assign,
+                fname.clone(),
+                run_args.clone(),
+                dexp.clone(),
+            ));
+        }
         start_eff.push(Effect::Add(running.clone(), run_args.clone()));
         d.actions.push(Action {
             name: start_name.clone(),
@@ -320,11 +368,11 @@ pub fn compile(domain: &Domain, problem: &Problem) -> TemporalCompiled {
 
         // end snap: (at-end conditions + invariant + token) -> at-end effects, drop token
         let end_pre = and_formulas(vec![
-            subst_f(&end_cond0),
+            subst_f_end(&end_cond0),
             invariant.clone(),
             Formula::Atom(running.clone(), run_args.clone()),
         ]);
-        let mut end_eff: Vec<Effect> = end_effs0.iter().map(&subst_e).collect();
+        let mut end_eff: Vec<Effect> = end_effs0.iter().map(&subst_e_end).collect();
         end_eff.push(Effect::Del(running.clone(), run_args.clone()));
         d.actions.push(Action {
             name: end_name.clone(),
@@ -372,10 +420,29 @@ pub fn compile(domain: &Domain, problem: &Problem) -> TemporalCompiled {
 
     TemporalCompiled {
         domain: d,
-        problem: problem.clone(),
+        problem: p,
         snaps,
         til_ops,
     }
+}
+
+/// Every binding of `params` over the problem's objects, in object-table
+/// order: the init rows of a hidden per-action fluent.
+fn bindings_of(params: &[(Sym, Sym)], objs: &HashMap<Sym, Vec<Sym>>) -> Vec<Vec<Sym>> {
+    let mut out: Vec<Vec<Sym>> = vec![Vec::new()];
+    for (_, ty) in params {
+        let cands: &[Sym] = objs.get(ty).map(Vec::as_slice).unwrap_or(&[]);
+        let mut next = Vec::with_capacity(out.len() * cands.len());
+        for b in &out {
+            for c in cands {
+                let mut b2 = b.clone();
+                b2.push(c.clone());
+                next.push(b2);
+            }
+        }
+        out = next;
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -813,7 +880,37 @@ fn solve_prefless(domain: &Domain, problem: &Problem, threads: usize) -> Option<
         if dbg {
             eprintln!("wall: compression rung declined ({why})");
         }
-        return solve_decision_epoch(domain, problem, threads);
+        let plan = solve_decision_epoch(domain, problem, threads);
+        if plan.is_some() {
+            return plan;
+        }
+        // THE REFILL (0.29 Lane 3): the ladder's caps tripped with wall left
+        // and nothing else will spend it on a task the compression rung
+        // declined. See `refill_ladder`.
+        return refill_ladder(domain, problem, threads);
+    }
+    // 0.32 Lane K, the order under constraints: the rung's search under the
+    // monitor-compiled shadow is slow (storage-time-constraints: ~400
+    // evaluations a second) and on the rows the ladder solves its plan
+    // loses on makespan anyway, so on a CONSTRAINED task the ladder goes
+    // first and the rung gets what the ladder left (`Bet::Rest`).
+    // `FF_TCOMPRESS_TRAJ_FIRST=1` keeps the bet-first order.
+    let constrained = !domain.constraints.is_empty() || !problem.constraints.is_empty();
+    if constrained && std::env::var("FF_TCOMPRESS_TRAJ_FIRST").is_err() {
+        if let Some(plan) = solve_decision_epoch(domain, problem, threads) {
+            return Some(plan);
+        }
+        if crate::search::wall_remaining_secs().map_or(true, |s| s > 1.0) {
+            if dbg {
+                eprintln!("wall: compression rung (constrained) on what the ladder left");
+            }
+            if let Some(plan) =
+                crate::tcompress::solve(domain, problem, threads, crate::tcompress::Bet::Rest)
+            {
+                return Some(plan);
+            }
+        }
+        return refill_ladder(domain, problem, threads);
     }
     match crate::tcompress::solve(domain, problem, threads, crate::tcompress::Bet::First) {
         Some(banked) => {
@@ -857,7 +954,8 @@ fn solve_prefless(domain: &Domain, problem: &Problem, threads: usize) -> Option<
                     problem,
                     threads,
                     crate::tcompress::Bet::Rest,
-                );
+                )
+                .or_else(|| refill_ladder(domain, problem, threads));
             }
             plan
         }
@@ -868,6 +966,7 @@ fn solve_prefless(domain: &Domain, problem: &Problem, threads: usize) -> Option<
 /// decision-epoch ladder, the exhaustion rung -- exactly what
 /// `solve_prefless` was before 0.28.
 fn solve_decision_epoch(domain: &Domain, problem: &Problem, threads: usize) -> Option<TimedPlan> {
+    NODE_CAP_TRIPPED.with(|c| c.set(false));
     // The SAT rung's arming policy (0.24 Phase 3), per the house law (no
     // sweep arms = no evidence): `FF_NO_SAT` is the byte-identity restore
     // — with it set this function IS `solve_ladder`, byte for byte. The
@@ -1440,12 +1539,7 @@ pub(crate) fn trpg_info(
     for (&end_op, (pos, _neg, _num)) in inv.iter() {
         let mut wins: Vec<TrpgWindow> = Vec::new();
         for &p in pos {
-            let mut adders: Vec<usize> = task
-                .add_by_fact
-                .slice(p as usize)
-                .iter()
-                .map(|&o| o as usize)
-                .collect();
+            let mut adders: Vec<usize> = task.achievers(p as usize).map(|o| o as usize).collect();
             adders.sort_unstable();
             adders.dedup();
             let init_true = crate::bitset::test(&task.init_bits, p as usize);
@@ -2356,11 +2450,11 @@ fn predicate_goal_thresholds(task: &PackedTask, kind: &[Kind], goal_pos: &[u32])
         }
     };
     for &gf in goal_pos {
-        for &oi in task.add_by_fact.slice(gf as usize) {
+        for oi in task.achievers(gf as usize) {
             let oi = oi as usize;
             collect_thr(oi, &mut out); // classical / direct numeric precond
             for &f in task.pre_pos.slice(oi) {
-                for &start in task.add_by_fact.slice(f as usize) {
+                for start in task.achievers(f as usize) {
                     if matches!(kind[start as usize], Kind::Start { .. }) {
                         collect_thr(start as usize, &mut out); // bridged START precond
                     }
@@ -2419,7 +2513,7 @@ fn extract_landmarks(task: &PackedTask, seed: &[NumPre]) -> Vec<NumPre> {
             // recipe's numeric inputs are on the matching START snap — bridge via the
             // RUNNING token (END requires it, START adds it).
             for &f in task.pre_pos.slice(oi) {
-                for &start in task.add_by_fact.slice(f as usize) {
+                for start in task.achievers(f as usize) {
                     add_pre_num(start as usize, &mut work);
                 }
             }
@@ -2545,7 +2639,7 @@ fn compute_demand(task: &PackedTask, kind: &[Kind], seed: &[NumPre], weight: i64
         let mut consumers: FxHashSet<usize> = FxHashSet::default();
         consumers.insert(oi);
         for &f in task.pre_pos.slice(oi) {
-            for &start in task.add_by_fact.slice(f as usize) {
+            for start in task.achievers(f as usize) {
                 if matches!(kind[start as usize], Kind::Start { .. }) {
                     consumers.insert(start as usize);
                 }
@@ -3107,22 +3201,109 @@ fn push_node(
 /// The byte arm below binds first whenever states run heavy.
 const MAX_NODES: usize = 400_000;
 
-/// The deterministic per-pass node cap: the classical `node_cap_for` byte
-/// model, extended with the temporal extras — one stored `TNode` (State +
-/// agenda) in `nodes`, one visited key (StateKey bits + relevant fluent
-/// values + agenda copy), fixed container overhead on top. Built from
-/// STATIC task dims alone, so it holds identical across thread counts and
-/// runs — an eval-count budget, never a clock. Agenda estimate is TIL
-/// count plus a small open-interval allowance; `FF_TEMPORAL_NODE_CAP`
-/// overrides the count outright (`0` disables it). Ceilinged by the old
-/// 400k count cap regardless.
+/// Deterministic per-pass node cap: the classical `node_cap_for` byte model
+/// extended with the temporal extras — one stored `TNode` (State + agenda) in
+/// `nodes` plus one visited key (StateKey bits + relevant fluent vals + agenda
+/// copy), and fixed container overhead. Sized from STATIC task dims only, so
+/// it is identical across thread counts and runs (an eval-count-style budget,
+/// never wall clock). The agenda estimate is TIL count + a small open-interval
+/// allowance; `FF_TEMPORAL_NODE_CAP` overrides the count directly (`0`
+/// disables). Bounded above by the historical 400k count cap AT SCALE ONE:
+/// the refill's scale multiplies past it, under the measured memory wall.
 fn temporal_node_cap(task: &PackedTask, til_len: usize, bytes: usize) -> usize {
+    let scale = NODE_CAP_SCALE.with(|c| c.get());
     if let Ok(v) = std::env::var("FF_TEMPORAL_NODE_CAP") {
         if let Ok(n) = v.trim().parse::<usize>() {
-            return if n == 0 { usize::MAX } else { n };
+            return if n == 0 {
+                usize::MAX
+            } else {
+                n.saturating_mul(scale)
+            };
         }
     }
-    (bytes / temporal_per_node_bytes(task, til_len)).min(MAX_NODES)
+    scaled_node_cap(bytes / temporal_per_node_bytes(task, til_len), scale)
+}
+
+/// The model cap, clamped to the historical count ceiling, THEN scaled. The
+/// first build of the refill (0.29 Lane 3) scaled first and clamped after, so
+/// on every task whose model already sat on the ceiling -- the whole
+/// constraints board -- x2 through x64 were all 400,000 nodes: six identical
+/// 3 s passes and "exhausted its budgets with 38 s of wall left" (tpp-
+/// metric-time-constraints i11, solo). The env-cap fixture never saw it; the
+/// unit pin below does.
+fn scaled_node_cap(model_cap: usize, scale: usize) -> usize {
+    model_cap.min(MAX_NODES).saturating_mul(scale)
+}
+
+thread_local! {
+    /// THE REFILL (0.29 Lane 3). The per-pass node cap is a MODEL of what the
+    /// memory budget affords, and on the constraints board the model tripped
+    /// in seconds and the ladder exited with most of a minute unspent -- 37
+    /// cells read "temporal ladder exhausted its budgets with N s of wall
+    /// left" on cut28, and the compression rung's second attempt does not
+    /// cover them because it declines trajectory constraints. When the ladder
+    /// comes back empty with wall to spend, `solve_prefless` doubles this and
+    /// runs it again under the MEASURED memory wall, until a plan, the wall,
+    /// or the 64x round. `FF_NO_TNODE_REFILL=1` restores the single pass.
+    static NODE_CAP_SCALE: std::cell::Cell<usize> = const { std::cell::Cell::new(1) };
+    /// Set by a pass that ended on its NODE cap (not its wall, not its
+    /// evaluation budget); cleared when a ladder starts. The refill's licence:
+    /// an empty ladder that never tripped a cap exhausted its space, and
+    /// running it again larger proves nothing -- `tests/ladder_dedup.rs`
+    /// counts exactly those passes on an unsolvable ring.
+    static NODE_CAP_TRIPPED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The largest scale the last [`refill_ladder`] reached (1 = it never
+    /// refilled), so an unsolved verdict can say what the wall was spent
+    /// on (Lane 3's kill clause: `ipc5-constraints` 28 → 28 with the wall
+    /// spent; the note names the rounds).
+    static REFILL_SCALE_REACHED: std::cell::Cell<usize> = const { std::cell::Cell::new(1) };
+}
+
+/// The node-cap scale the last temporal refill reached on this thread: 1
+/// when nothing was refilled, else the x2..x64 the ladder was last run at.
+pub(crate) fn refill_scale_reached() -> usize {
+    REFILL_SCALE_REACHED.with(|c| c.get())
+}
+
+/// Run the decision-epoch ladder again with the node cap doubled each round
+/// while the last round tripped a node cap and the wall has more than a
+/// second left, under the memory wall (the
+/// refill is optional work in the one sense that matters: a larger arena is
+/// the runner's kill a moment away, and a task with no plan yet is exactly
+/// the one the 0.28 memory wall does not arm on by itself). The scale is
+/// restored on the way out whatever happened.
+fn refill_ladder(domain: &Domain, problem: &Problem, threads: usize) -> Option<TimedPlan> {
+    if std::env::var("FF_NO_TNODE_REFILL").is_ok() {
+        return None;
+    }
+    let dbg = std::env::var("FF_WALL_DEBUG").is_ok();
+    let base = NODE_CAP_SCALE.with(|c| c.get());
+    let mut scale = base;
+    let mut plan = None;
+    REFILL_SCALE_REACHED.with(|c| c.set(1));
+    // Under a DECLARED wall only: unwalled, a task that ended on its caps
+    // has no clock to spend and an API caller gets the single deterministic
+    // pass it always got (tests/ladder_dedup.rs pins that count).
+    while plan.is_none()
+        && NODE_CAP_TRIPPED.with(|c| c.get())
+        && scale < base * 64
+        && crate::search::wall_remaining_secs().is_some_and(|s| s > 1.0)
+    {
+        scale *= 2;
+        NODE_CAP_SCALE.with(|c| c.set(scale));
+        REFILL_SCALE_REACHED.with(|c| c.set(scale / base));
+        if dbg {
+            eprintln!(
+                "wall: temporal node cap refilled x{scale} ({:?} s of wall left)",
+                crate::search::wall_remaining_secs()
+            );
+        }
+        // Arms the memory wall for this round (a zero reserve keeps the deadline).
+        let _bounded = crate::search::tighten_deadline(0.0);
+        plan = solve_decision_epoch(domain, problem, threads);
+    }
+    NODE_CAP_SCALE.with(|c| c.set(base));
+    plan
 }
 
 /// The temporal node arena's per-node byte model — the cap's denominator
@@ -3524,6 +3705,9 @@ fn temporal_search(
             );
         }
         if nodes.len() > max_nodes || *budget == 0 || wall_hit {
+            if nodes.len() > max_nodes {
+                NODE_CAP_TRIPPED.with(|c| c.set(true));
+            }
             if dbg {
                 eprintln!(
                     "[tsearch] cap hit (nodes {} / max {max_nodes}, budget left {budget}) at {}ms",
@@ -4514,8 +4698,25 @@ pub struct SoftScorer<'a> {
     objs: HashMap<Sym, Vec<Sym>>,
     goal_prefs: Vec<(String, Formula)>,
     exp: crate::constraints::Expanded,
-    c: TemporalCompiled,
-    task: PackedTask,
+    /// The FULL snap compile and its grounding -- only under `FF_SCORE_FULL`
+    /// (0.29 Lane 1, the scorer at plan size): grounding the whole task to
+    /// score one plan cost 4.4 GB on pipesworld-complex and 12.7 s on
+    /// pathways-complex i20, and four complex cells banked "NOT scored"
+    /// because the memory budget left no room for it. By default `score`
+    /// specialises the domain to the plan's own steps and grounds THAT
+    /// (`tcompress::specialise`), so the scorer costs what the plan is.
+    full: Option<(TemporalCompiled, PackedTask)>,
+    /// The original init's atoms by display: a fact the plan-sized grounding
+    /// never reaches reads from here when a preference asks (static-true
+    /// facts are compiled away; nothing else the plan did not touch is
+    /// true).
+    init: std::collections::HashSet<String>,
+    /// The last plan-sized grounding, keyed by the plan's distinct ground
+    /// steps: the tiers score the banked plan and then the chase's, and a
+    /// chase that returned the same plan (or none) scores on the grounding
+    /// already built -- a replay, as the full scorer's second score was.
+    #[allow(clippy::type_complexity)]
+    cache: std::cell::RefCell<Option<(Vec<String>, TemporalCompiled, PackedTask)>>,
 }
 
 impl<'a> SoftScorer<'a> {
@@ -4535,32 +4736,100 @@ impl<'a> SoftScorer<'a> {
         if goal_prefs.is_empty() && exp.soft.is_empty() && !cond_prefs_declared {
             return None;
         }
-        let c = compile(domain, problem);
-        let task = crate::ground::ground_task(&c.domain, &c.problem, 1)?;
+        let full = if std::env::var("FF_SCORE_FULL").is_ok() {
+            let c = compile(domain, problem);
+            let task = crate::ground::ground_task(&c.domain, &c.problem, 1)?;
+            Some((c, task))
+        } else {
+            None
+        };
+        let init = problem
+            .init_atoms
+            .iter()
+            .map(|(p, a)| {
+                if a.is_empty() {
+                    format!("({p})")
+                } else {
+                    format!("({p} {})", a.join(" "))
+                }
+            })
+            .collect();
         Some(SoftScorer {
             domain,
             problem,
             objs,
             goal_prefs,
             exp,
-            c,
-            task,
+            full,
+            init,
+            cache: std::cell::RefCell::new(None),
         })
+    }
+
+    /// [`Self::prepare`] with the FULL grounding, whatever the hatch says --
+    /// the fixture that pins the plan-sized scorer to it.
+    pub fn prepare_full(domain: &'a Domain, problem: &'a Problem) -> Option<Self> {
+        let mut s = Self::prepare(domain, problem)?;
+        if s.full.is_none() {
+            let c = compile(domain, problem);
+            let task = crate::ground::ground_task(&c.domain, &c.problem, 1)?;
+            s.full = Some((c, task));
+        }
+        Some(s)
     }
 
     /// Score one plan. `None` when the plan does not replay, or when it
     /// touches no preference at all (a pair whose only preferences are
     /// action conditions, and a plan that applies none of those actions).
     pub fn score(&self, plan: &TimedPlan) -> Option<SoftScore> {
+        if let Some((c, task)) = &self.full {
+            return self.replay(c, task, plan, plan);
+        }
+        // The scorer at plan size: the domain specialised to this plan's
+        // steps, compiled and grounded -- `steps` ops, not the task's.
+        let (special, renamed) = crate::tcompress::specialise(self.domain, plan).ok()?;
+        let mut sig: Vec<String> = plan.steps.iter().map(|s| s.action.clone()).collect();
+        sig.sort();
+        sig.dedup();
+        let hit = self
+            .cache
+            .borrow()
+            .as_ref()
+            .is_some_and(|(k, _, _)| *k == sig);
+        if !hit {
+            let c = compile(&special, self.problem);
+            let task = crate::ground::ground_task(&c.domain, &c.problem, 1)?;
+            *self.cache.borrow_mut() = Some((sig, c, task));
+        }
+        let cache = self.cache.borrow();
+        let (_, c, task) = cache.as_ref()?;
+        self.replay(c, task, &renamed, plan)
+    }
+
+    /// Replay `ops_plan` (the plan as the grounded `task` names its actions)
+    /// and score it; `plan` is the original, whose step heads name the
+    /// durative actions the condition preferences live on. The two are the
+    /// same object on the full grounding and the renamed/original pair on
+    /// the plan-sized one.
+    fn replay(
+        &self,
+        c: &TemporalCompiled,
+        task: &PackedTask,
+        ops_plan: &TimedPlan,
+        plan: &TimedPlan,
+    ) -> Option<SoftScore> {
         let SoftScorer {
             domain,
             problem,
             objs,
             goal_prefs,
             exp,
-            c,
-            task,
+            ..
         } = self;
+        let init = Some(&self.init);
+        let ev = |task: &PackedTask, state: &State, phi: &Formula| {
+            crate::verify::eval_formula_init(task, state, phi, init)
+        };
         // Condition preferences (0.28 Lane B): `(preference p (at start phi))`
         // on a durative action, bound per plan step. The search drops them
         // (grounding reads a positive Pref as true); the count lives here, one
@@ -4618,7 +4887,7 @@ impl<'a> SoftScorer<'a> {
             step: Option<usize>,
         }
         let mut hs: Vec<H> = Vec::new();
-        for (si, step) in plan.steps.iter().enumerate() {
+        for (si, step) in ops_plan.steps.iter().enumerate() {
             let mut it = step.action.splitn(2, ' ');
             let head = it.next().unwrap_or("");
             let rest = it.next();
@@ -4683,9 +4952,7 @@ impl<'a> SoftScorer<'a> {
             }
         }
         for (_, f) in &mut folds {
-            f.step_at(0.0, &mut |phi| {
-                crate::verify::eval_formula(task, &state, phi)
-            });
+            f.step_at(0.0, &mut |phi| ev(task, &state, phi));
         }
         // (step, condition index, violated so far) for each open `over all`
         // preference: it reads every state strictly inside its action's
@@ -4694,7 +4961,7 @@ impl<'a> SoftScorer<'a> {
         let mut cond_seen: Vec<(String, bool)> = Vec::new();
         for h in &hs {
             for (s, k, v) in &mut open {
-                if !*v && !crate::verify::eval_formula(task, &state, &cond_prefs[*s][*k].2) {
+                if !*v && !ev(task, &state, &cond_prefs[*s][*k].2) {
                     *v = true;
                 }
             }
@@ -4704,7 +4971,7 @@ impl<'a> SoftScorer<'a> {
                         (ts, h.is_start),
                         (TimeSpec::Start, true) | (TimeSpec::End, false)
                     ) {
-                        let held = crate::verify::eval_formula(task, &state, phi);
+                        let held = ev(task, &state, phi);
                         cond_seen.push((name.clone(), !held));
                     }
                 }
@@ -4731,9 +4998,7 @@ impl<'a> SoftScorer<'a> {
                 }
             }
             for (_, f) in &mut folds {
-                f.step_at(h.time, &mut |phi| {
-                    crate::verify::eval_formula(task, &state, phi)
-                });
+                f.step_at(h.time, &mut |phi| ev(task, &state, phi));
             }
         }
 
@@ -4763,7 +5028,7 @@ impl<'a> SoftScorer<'a> {
             }
         }
         for (name, phi) in goal_prefs.iter() {
-            if crate::verify::eval_formula(task, &state, phi) {
+            if ev(task, &state, phi) {
                 satisfied += 1;
             } else {
                 violated.push(name.clone());
@@ -5270,8 +5535,8 @@ fn epsilon_separate(
         edges.push((w[0], w[1], EPS));
     }
     // duration equality: end = start + dur  (two inequalities)
-    for si in 0..plan.steps.len() {
-        if let Some(dur) = plan.steps[si].duration {
+    for (si, step) in plan.steps.iter().enumerate() {
+        if let Some(dur) = step.duration {
             let (mut s, mut e) = (None, None);
             for (hi, h) in hs.iter().enumerate() {
                 if h.step == si {
@@ -5344,6 +5609,18 @@ fn epsilon_separate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_refill_scale_survives_the_count_ceiling() {
+        // A model that sits on the ceiling (the constraints board's shape).
+        assert_eq!(scaled_node_cap(10 * MAX_NODES, 1), MAX_NODES);
+        assert_eq!(scaled_node_cap(10 * MAX_NODES, 2), 2 * MAX_NODES);
+        assert_eq!(scaled_node_cap(10 * MAX_NODES, 64), 64 * MAX_NODES);
+        // A model under the ceiling scales from where it is.
+        assert_eq!(scaled_node_cap(1_000, 4), 4_000);
+        // Saturation, never a wrap.
+        assert_eq!(scaled_node_cap(usize::MAX, usize::MAX), usize::MAX);
+    }
 
     /// The 0.23 Phase 2 pin, unit half (integration half:
     /// tests/temporal_constraints.rs): a monitor's violation flip is

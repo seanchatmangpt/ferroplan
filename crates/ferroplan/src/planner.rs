@@ -18,6 +18,17 @@ pub fn run_planner(
     opts: &crate::Options,
     ipc: bool,
 ) -> (String, i32) {
+    // The wall clock (`FF_TIME_LIMIT`) is armed HERE, before the parse, as
+    // `api::solve` arms it (0.31 Phase 0.4). Until now the text path
+    // grounded and ran its partition-first attempt with no wall armed --
+    // `crate::solve` arms it, and the text path never passes through
+    // `crate::solve` -- so a ring(40,12) under `FF_TIME_LIMIT=12` narrated
+    // `remaining None` and ran past 30 s (found 2026-10-17 calibrating the
+    // Lane 6 fixture). The boards and every probe go through `--json`, so
+    // no measurement was touched; the drop-in's contract was. Arming is a
+    // process-wide `OnceLock`: a second arm is a no-op, so the library path
+    // reached from here is unchanged.
+    crate::search::arm_wall_limit();
     // `--mode sat` (0.24, the wing): the SAT compilation owns its own text
     // rendering — the capped/declined honesty lives in the notes, and the
     // no-plan line never says "unsolvable" (a bounded-horizon verdict is
@@ -31,6 +42,7 @@ pub fn run_planner(
         opts.threads
     }
     .max(1);
+    let _asked = crate::parallel::asked(opts.threads);
     let cfg =
         crate::search::SearchCfg::from_weights(opts.weight_g, opts.weight_h, opts.max_evaluated);
     let mut out = String::new();
@@ -401,20 +413,64 @@ fn plan_pddl3(
     // Incumbent zero (0.28 Lane I) -- the library path's rule, so text and
     // JSON agree on which rows solve.
     let (seed_d, seed_p) = seed_pair.map_or((domain, problem), |(d, p)| (d, p));
-    let seed = pddl3::hard_goal_seed(seed_d, seed_p, &task, threads, cfg);
+    let (seed_names, seed_task) = pddl3::hard_goal_plan_with_task(seed_d, seed_p, threads, cfg);
+    // THE POLISH FIRST (0.29 Lane 1), as in api.rs: on the seed's task,
+    // before anything else spends the wall; the seed task is dropped after.
+    let mut polish_note: Option<String> = None;
+    let seed_names = match (&seed_names, &seed_task) {
+        (Some(names), Some(st)) => {
+            match pddl3::polish_first(domain, problem, names, st, threads, cfg) {
+                Some((polished, metric)) => {
+                    polish_note = Some(format!(
+                        "preference polish before the optimizer: {} steps, metric {metric}",
+                        polished.len()
+                    ));
+                    Some(polished)
+                }
+                None => seed_names,
+            }
+        }
+        _ => seed_names,
+    };
+    drop(seed_task);
+    let seed_task: Option<pddl3::SeedTask> = None;
+    let seed = seed_names
+        .as_deref()
+        .and_then(|names| pddl3::lift_seed(&task, names));
+    if let Some(n) = &polish_note {
+        out.push_str(&format!("; {n}\n"));
+    }
     // The optimizer improves a plan that could already be reported, so it
     // stops a reserve short of the wall (the Lane S rule): the runner kills
     // AT the wall, and a metric polished until 60.4 s is a row lost.
     let _report_wall = crate::search::reserve_for_report(task.n_ops);
-    match pddl3::metric_optimize_seeded(
-        &task,
-        cf,
-        &forgos,
-        &groups,
-        c.folded_metric,
-        threads,
-        seed.as_deref(),
-    ) {
+    // The polish's share of the wall (0.29 Lane 1), as in api.rs.
+    let ground_secs = crate::search::wall_elapsed_secs().unwrap_or(0.0);
+    // The share is taken only when the polish can USE it: a plain seed task
+    // to search on and a body its fast path can express (lanes-1004/lane1s:
+    // on storage the share bought nothing and cost the optimizer its plans).
+    let polish_share = (pddl3::polish_applies(domain, problem)
+        && seed_task
+            .as_ref()
+            .is_some_and(|s| pddl3::seed_is_plain(&s.task))
+        && pddl3::polish_fast_expressible(domain, problem))
+    .then(crate::search::wall_remaining_secs)
+    .flatten()
+    .map(|rem| rem * pddl3::polish_frac())
+    .filter(|share| *share >= pddl3::polish_min_share(ground_secs, seed_task.as_ref()));
+    let optimized = {
+        let _opt_wall = polish_share.and_then(crate::search::tighten_deadline);
+        pddl3::metric_optimize_seeded(
+            &task,
+            cf,
+            &forgos,
+            &groups,
+            c.folded_metric,
+            threads,
+            seed.as_deref(),
+        )
+    };
+    match optimized {
         Some(pddl3::SeededResult {
             result: r,
             from_seed,
@@ -431,6 +487,70 @@ fn plan_pddl3(
             }
             if !r.proven {
                 note.push_str(" search bound hit; value is best-found, not proven optimal.");
+            }
+            // THE FIRST IMPROVING STEP (0.29 Lane 1), the text path's twin of
+            // api.rs: the polished plan lives in the ORIGINAL task's names,
+            // so it is rendered off a grounding of the original pair.
+            let incumbent: Vec<(String, Vec<String>)> = r
+                .ops
+                .iter()
+                .map(|&oi| task.op_display[oi].as_str())
+                .filter(|d| {
+                    let head = d.split_whitespace().next().unwrap_or("");
+                    !c.synthetic.contains(head) && head != crate::constraints::END_ACTION
+                })
+                .map(|d| {
+                    let mut it = d.split_whitespace();
+                    (
+                        it.next().unwrap_or("").to_string(),
+                        it.map(str::to_string).collect(),
+                    )
+                })
+                .collect();
+            if let Some(p) = pddl3::polish_if_affordable(
+                domain,
+                problem,
+                &incumbent,
+                threads,
+                cfg,
+                ground_secs,
+                seed_task.as_ref(),
+            ) {
+                if let Some(orig) = crate::ground::ground_task(domain, problem, 1) {
+                    let ops: Option<Vec<usize>> = p
+                        .steps
+                        .iter()
+                        .map(|(a, args)| {
+                            let disp = if args.is_empty() {
+                                a.clone()
+                            } else {
+                                format!("{a} {}", args.join(" "))
+                            };
+                            orig.op_display.iter().position(|d| *d == disp)
+                        })
+                        .collect();
+                    if let Some(ops) = ops {
+                        note.push_str(&format!(
+                            " preference polish: {} more satisfied ({}), metric {} -> {}.",
+                            p.gained.len(),
+                            p.gained.join(", "),
+                            c.display_metric(r.cost),
+                            p.metric
+                        ));
+                        render_plan(
+                            out,
+                            &orig,
+                            &ops,
+                            Some(p.metric),
+                            threads,
+                            &c,
+                            r.iterations,
+                            ipc,
+                            &note,
+                        );
+                        return 0;
+                    }
+                }
             }
             render_plan(
                 out,
@@ -599,6 +719,7 @@ pub fn run_ff(domain_src: &str, problem_src: &str, opts: &crate::Options) -> (St
         opts.threads
     }
     .max(1);
+    let _asked = crate::parallel::asked(opts.threads);
     let cfg =
         crate::search::SearchCfg::from_weights(opts.weight_g, opts.weight_h, opts.max_evaluated);
     let mut out = String::new();

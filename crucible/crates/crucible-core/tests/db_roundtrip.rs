@@ -312,6 +312,55 @@ fn unavailable_validation_is_not_a_rejection() {
     assert_eq!(rows, 256);
 }
 
+/// **A plan VAL rejected is not a solve, in `compare` either (the 0.31 cut).**
+/// `attempts_by_board` is what the estimators of `crucible compare` read, and
+/// it took `run.solved` on its word: on cut31 it counted 5,724 where the
+/// standings -- which drop a rejected plan, `Referee::is_solved` -- counted
+/// 5,722. The two rows were tidybot plans that walked through a fact and its
+/// negation both true. One solved row of the fixture is given a rejection
+/// here; the estimators must see one solve fewer, and an UNAVAILABLE
+/// validation (NULL) must go on counting.
+#[test]
+fn a_rejected_plan_is_not_a_solve_to_the_estimators() {
+    let scratch = Scratch::new("val-rejected");
+    let raw = committed_raw();
+    let solved = raw
+        .lines()
+        .filter(|l| l.contains(r#""solved": true"#))
+        .count();
+    let mut flipped = false;
+    let doctored: String = raw
+        .lines()
+        .map(|l| {
+            if !flipped && l.contains(r#""solved": true"#) && l.contains(r#""val": true"#) {
+                flipped = true;
+                l.replacen(r#""val": true"#, r#""val": false"#, 1)
+            } else {
+                l.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    assert!(flipped, "the fixture has a solved, validated row to reject");
+    let art = artifacts(&scratch, "artifacts", &doctored);
+    let db = Db::open(&scratch.join("db")).expect("open");
+    let built = rebuild_from_artifacts(db.writer(), &manifest(), &art, None).expect("rebuild");
+    let b = &built[0];
+    let reader = db.reader().expect("reader");
+
+    assert_eq!(reader.val_rejected(b.board_id, b.engine_id).unwrap(), 1);
+    let attempts = reader
+        .attempts_by_board(b.board_id, b.engine_id)
+        .expect("attempts");
+    assert_eq!(attempts.len(), 256);
+    assert_eq!(
+        attempts.iter().filter(|a| a.solved).count(),
+        solved - 1,
+        "the rejected plan still reads as a solve"
+    );
+}
+
 /// The four boards with a real timeline are the only ones whose samples can be
 /// imported at all, and importing one twice must not double it -- a doubled
 /// timeline does not change the resume gate's verdict, it just makes every
@@ -536,5 +585,45 @@ fn the_per_process_breakdown_survives_the_batch() {
     assert_eq!(
         r.competitors_between(110.0, 130.0).expect("competitors"),
         vec![("corespotlightd".to_string(), 12.0)]
+    );
+}
+
+/// The canary's baseline percentile leaves out readings stamped beside
+/// foreign load (0.30 Phase 0.3). Five idle readings at 0.52 s and five
+/// taken under Spotlight at 1.27 s: the p25 is the idle line, not a blend;
+/// an unstamped reading (NULL, from before the column) still counts.
+#[test]
+fn a_reading_beside_foreign_load_does_not_set_the_baseline() {
+    let scratch = Scratch::new("canary-foreign");
+    let db = Db::open(&scratch.join("db")).expect("open");
+    let w = db.writer();
+    for i in 0..5 {
+        w.canary(100.0 + i as f64, "c".into(), 0.52, true, 0, Some(3.0));
+        w.canary(200.0 + i as f64, "c".into(), 1.27, true, 0, Some(315.0));
+    }
+    w.flush().expect("flush");
+    let r = db.reader().expect("reader");
+    let line = r
+        .canary_baseline("c", 100, 0.25)
+        .expect("baseline")
+        .expect("rows");
+    assert!(
+        (line - 0.52).abs() < 1e-9,
+        "the Spotlight readings raised the line to {line}"
+    );
+    // A lenient night's readings alone give no line at all, rather than a
+    // slow one.
+    let w = db.writer();
+    for i in 0..5 {
+        w.canary(300.0 + i as f64, "d".into(), 2.58, true, 0, Some(185.0));
+    }
+    w.flush().expect("flush");
+    assert_eq!(r.canary_baseline("d", 100, 0.25).expect("baseline"), None);
+    // Unstamped rows are the pre-column history and still count.
+    w.canary(400.0, "e".into(), 0.77, true, 0, None);
+    w.flush().expect("flush");
+    assert_eq!(
+        r.canary_baseline("e", 100, 0.25).expect("baseline"),
+        Some(0.77)
     );
 }

@@ -1,15 +1,14 @@
-//! Recon over the packed task, no allocator on the hot circuit: every working
-//! buffer lives in a reusable `Scratch` a worker claims once and wipes clean
-//! between passes — never rebuilt from scratch, never handed back to the heap.
-//! That kills the per-state allocation churn — and the cross-thread contention
-//! it was feeding the global allocator — the choke point capping both raw
-//! speed and how far this scales across workers.
+//! FF relaxed-plan heuristic over the packed task, allocation-free on the hot
+//! path: all working buffers live in a reusable `Scratch` that a worker thread
+//! creates once and resets per evaluation (cleared, never re-allocated). This
+//! removes the per-state allocation churn — and the global-allocator contention
+//! it caused across worker threads — which was the main limit on both raw speed
+//! and parallel scaling.
 //!
-//! Same tradecraft as the (oracle-verified) metricff heuristic: strip the
-//! deletes, build the graph, walk it in two passes with monotone numeric
-//! interval bounds, take the earliest achiever, count the numeric repeats.
-//! The best-first engine only wants `h` — the helpful-action set stays dark
-//! unless someone asks for it.
+//! Same algorithm as the (oracle-verified) metricff heuristic: a delete-relaxed
+//! planning graph with monotone numeric interval bounds, two-phase layering,
+//! lowest-layer achiever selection, and numeric repetition counting. The
+//! best-first engine only needs `h`, so the helpful-action set is not computed.
 
 use crate::bitset;
 use crate::packed::PackedTask;
@@ -43,9 +42,8 @@ pub(crate) enum RpgExit {
     Cap,
 }
 
-/// Instrumentation only, no load-bearing role — tallies for FF_RES_DEBUG,
-/// dumped when the search hits its cap. Kept atomic; `h` runs hot across
-/// worker threads and these counters take hits from all of them.
+/// Measurement-only phase accumulators (FF_RES_DEBUG; printed by the search
+/// cap dump). Atomic because h runs on worker threads.
 pub static T_RESET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static T_BUILD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static T_EXTRACT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -111,32 +109,77 @@ pub struct TrpgInfo {
     pub windows: Vec<Vec<TrpgWindow>>,
 }
 
-/// Standing kit, issued once per worker, reused every run of `relaxed`.
+/// Reusable per-worker working memory for `relaxed`.
+/// The `FF_*` hatches the relaxation reads, taken ONCE per [`Scratch`]
+/// (0.29 Lane 2's residue): `relaxed_to_inner` read up to six of them per
+/// evaluation through `std::env::var`, which takes the environment lock and
+/// scans it -- ~2 % of every numeric evaluation in the coins i18 profiles.
+/// A worker builds its `Scratch` once per solve, so a test that sets a
+/// hatch and then evaluates sees it, and the hot path reads a bool.
+#[derive(Clone, Copy, Debug)]
+pub struct Hatches {
+    pub no_need_dirs: bool,
+    pub no_numpre: bool,
+    pub nodamp: bool,
+    pub noskip: bool,
+    pub nosum: bool,
+    pub no_chain: bool,
+    pub depth_cap: usize,
+    pub no_consume: bool,
+    pub no_numh: bool,
+}
+
+impl Hatches {
+    pub fn from_env() -> Self {
+        let on = |v: &str| std::env::var(v).is_ok();
+        Hatches {
+            no_need_dirs: on("FF_NO_NEED_DIRS"),
+            no_numpre: on("FF_NO_NUMPRE"),
+            nodamp: on("FF_NUMPRE_NODAMP"),
+            noskip: on("FF_NUMPRE_NOSKIP"),
+            nosum: on("FF_NUMPRE_NOSUM"),
+            no_chain: on("FF_NO_NUMPRE_CHAIN"),
+            depth_cap: std::env::var("FF_NUMPRE_DEPTH")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .filter(|&n| n > 0)
+                .unwrap_or(4),
+            no_consume: on("FF_NO_CONSUME"),
+            no_numh: on("FF_NO_NUMH"),
+        }
+    }
+}
+
 pub struct Scratch {
+    /// The hatches, read once at construction.
+    pub hatch: Hatches,
     reached: Vec<bool>,
     fact_layer: Vec<u32>,
     op_layer: Vec<u32>,
-    /// Timestamp tag for `op_layer` / `selected` / `need_fact` membership — a
-    /// cell reads "live this pass" only when its stamp matches `gen`. Lets
-    /// `reset()` advance the clock in one tick instead of scrubbing every
-    /// array by hand each pass.
+    /// Generation stamp for `op_layer` / `selected` / `need_fact` membership: a
+    /// cell is "set this evaluation" iff its stamp == `gen`. Lets `reset()` bump
+    /// `gen` in O(1) instead of clearing these arrays every evaluation.
     gen: u32,
     op_stamp: Vec<u32>,
     applicable: Vec<u32>,
     lb: Vec<f64>,
     ub: Vec<f64>,
     selected: Vec<u32>,
+    /// How many times a selected op was charged (`select`'s `reps`), valid
+    /// iff `selected == gen`. The consumption charge (0.29 Lane 2) sums a
+    /// selected op's decreases that many times.
+    /// Read by the search's `FF_HTRACE=3` dump (0.30 Lane 2b) beside
+    /// `relaxed_plan_ops`; written only here.
+    pub(crate) sel_reps: Vec<i32>,
     need_fact: Vec<u32>,
     queue: Vec<u32>,
-    /// Ops already fired that carry ≥1 numeric effect worth tracking —
-    /// re-widened every layer.
+    /// applied ops with ≥1 relevant numeric effect (re-widened each layer).
     num_applied: Vec<u32>,
-    /// Ops already fired that carry ≥1 conditional effect — re-checked every
-    /// layer; the conditional payload triggers once its trigger condition
-    /// goes relaxed-reached.
+    /// applied ops with ≥1 conditional effect (re-checked each layer; their
+    /// conditional adds fire once the condition becomes relaxed-reached).
     cond_ops: Vec<u32>,
-    /// The helpful-action manifest: relaxed-plan ops already live in the
-    /// current state (op_layer 0). Filled during extraction, read by EHC.
+    /// FF helpful actions: relaxed-plan ops applicable in the current state
+    /// (op_layer 0). Populated during extraction; read by EHC.
     helpful: Vec<u32>,
     /// TRPG-lite time column (0.23 Phase 4 probe 2): earliest-achievable
     /// time per fact, valid only where `reached` and only on TIMED builds
@@ -152,6 +195,7 @@ impl Scratch {
     pub fn new(task: &PackedTask) -> Self {
         let nfl = task.fv0.len();
         Scratch {
+            hatch: Hatches::from_env(),
             reached: vec![false; task.n_facts],
             fact_layer: vec![INF; task.n_facts],
             op_layer: vec![INF; task.n_ops],
@@ -161,6 +205,7 @@ impl Scratch {
             lb: vec![0.0; nfl],
             ub: vec![0.0; nfl],
             selected: vec![0; task.n_ops],
+            sel_reps: vec![0; task.n_ops],
             need_fact: vec![0; task.n_facts],
             queue: Vec::with_capacity(task.n_facts),
             num_applied: Vec::with_capacity(task.n_ops),
@@ -172,8 +217,8 @@ impl Scratch {
     }
 
     fn reset(&mut self, task: &PackedTask, bits: &[u64], fv: &[f64], timed: bool) {
-        for f in 0..task.n_facts {
-            self.reached[f] = bitset::test(bits, f);
+        for (f, r) in self.reached[..task.n_facts].iter_mut().enumerate() {
+            *r = bitset::test(bits, f);
         }
         self.fact_layer.iter_mut().enumerate().for_each(|(f, l)| {
             *l = if self.reached[f] { 0 } else { INF };
@@ -207,11 +252,16 @@ impl Scratch {
     }
 }
 
-/// Push the monotone bounds outward from op `oi`'s numeric effects, RELEVANT
-/// fluents only — a fluent no precondition or goal ever reads can't move the
-/// heuristic's needle, so it's left alone. Skipping it costs nothing on
-/// accuracy and shuts down unbounded drift nobody's watching. Reports back
-/// whether any watched bound actually shifted.
+/// Widen monotone bounds from op `oi`'s numeric effects on RELEVANT fluents
+/// (effects on fluents that no precondition/goal reads cannot change the
+/// heuristic, so skipping them is exact and also stops irrelevant unbounded
+/// growth). Returns whether any relevant bound changed.
+///
+/// `#[inline(always)]` is load-bearing (0.29 Lane 2): adding the `needs`
+/// parameter in 0.28 tipped LLVM into keeping this a call, and the
+/// per-op-per-layer call on the numeric RPG cost 43% per evaluation on
+/// coins-2026 i18 (7.7 -> 11.0 us; `nm` shows the symbol only in 0.28.0).
+#[inline(always)]
 fn widen(
     neffs: &[NumEff],
     relevant: &[bool],
@@ -464,13 +514,12 @@ fn goal_done(
         && goal_num.iter().all(|np| num_sat(np, lb, ub, def))
 }
 
-/// Build the stripped-down (delete-relaxed) planning graph into `sc` —
-/// op_layer, reached facts, bounds. With `to_fixpoint` it ignores the goal
-/// entirely and keeps pushing until the graph stops moving, so every
-/// reachable op ends up with a layer stamped on it. Otherwise it cuts the
-/// run the instant the goal goes relaxed-reached. `sc` has to be wiped
-/// before this runs. Returns WHY it stopped (0.22 Phase 4 L0) — the
-/// satisficing callers ignore it, so their paths are byte-identical.
+/// Build the delete-relaxed planning graph into `sc` (op_layer / reached /
+/// bounds). With `to_fixpoint` it ignores the goal and runs to a fixpoint
+/// (so every reachable op gets a layer); otherwise it stops once the goal is
+/// relaxed-reached. `sc` must be reset first. Returns WHY it stopped
+/// (0.22 Phase 4 L0) — the satisficing callers ignore it, so their paths
+/// are byte-identical.
 fn build_rpg(
     task: &PackedTask,
     sc: &mut Scratch,
@@ -641,7 +690,7 @@ fn build_rpg(
         if !changed {
             return RpgExit::Fixpoint;
         }
-        if layer == NEED_PROBE_LAYER && std::env::var("FF_NO_NEED_DIRS").is_err() {
+        if layer == NEED_PROBE_LAYER && !sc.hatch.no_need_dirs {
             needs = Some(need_dirs(task, goal_num));
         }
         if layer > LAYER_CAP {
@@ -790,10 +839,10 @@ pub(crate) fn numeric_interval_audit(task: &PackedTask) -> Result<(), String> {
     Ok(())
 }
 
-/// Goal-blind sweep, run to a FIXPOINT: hands back `(fact_layer, op_layer)`
-/// with `u32::MAX` marking anything never reached. One graph build, that's
-/// all — landmark extraction ([`crate::landmarks`]) needs every reachable
-/// op's layer on record, not just the shallow slice that touches a goal.
+/// Goal-blind relaxed reachability to a FIXPOINT: returns `(fact_layer,
+/// op_layer)` with `u32::MAX` for unreached entries. One RPG build; used by
+/// landmark extraction ([`crate::landmarks`]), which needs every reachable
+/// op's layer, not just enough layers to touch a goal.
 pub fn reachability_layers(
     task: &PackedTask,
     sc: &mut Scratch,
@@ -815,13 +864,12 @@ pub fn reachability_layers(
     (sc.fact_layer.clone(), op_layer)
 }
 
-/// Range-check toward an ARBITRARY (sub)goal, `sc` reused across the call.
-/// `None` reads as dead end. This is the subplanner's compass — SGPlan-style
-/// partitioning steers by it, one subproblem goal at a time. Always
-/// TIME-BLIND — the TRPG-lite variant enters only through
-/// [`relaxed_helpful`] (the temporal pruned pass's door), so the complete
-/// passes and every classical/subplanner caller keep the historical
-/// heuristic byte-for-byte.
+/// Relaxed-plan heuristic toward an ARBITRARY (sub)goal, using reusable `sc`.
+/// None == dead end. This is the subplanner heuristic SGPlan-style partitioning
+/// drives with per-subproblem goals. Always TIME-BLIND — the TRPG-lite
+/// variant enters only through [`relaxed_helpful`] (the temporal pruned
+/// pass's door), so the complete passes and every classical/subplanner
+/// caller keep the historical heuristic byte-for-byte.
 pub fn relaxed_to(
     task: &PackedTask,
     sc: &mut Scratch,
@@ -900,7 +948,9 @@ fn relaxed_extract(
         if eval_numpre(np, fv, def).unwrap_or(false) {
             continue;
         }
-        if let Some((oi, reps)) = numeric_achiever(task, np, fv, def, &sc.op_stamp, sc.gen) {
+        if let Some((oi, reps)) =
+            numeric_achiever(task, np, fv, def, &sc.op_stamp, sc.gen, sc.hatch.no_numh)
+        {
             select(task, sc, oi, reps, &mut count);
             while head < sc.queue.len() {
                 let f = sc.queue[head] as usize;
@@ -931,10 +981,7 @@ fn relaxed_extract(
     // byte-identical, and the temporal groundings clear `charge_pre_num`
     // unless `FF_NUMPRE_TEMPORAL` arms it (0.26 F3 — see packed.rs).
     // `FF_NO_NUMPRE=1` restores the plateau regardless.
-    if task.charge_pre_num
-        && !task.pre_num.flat.is_empty()
-        && std::env::var("FF_NO_NUMPRE").is_err()
-    {
+    if task.charge_pre_num && !task.pre_num.flat.is_empty() && !sc.hatch.no_numpre {
         let selected_ops: Vec<usize> = (0..task.n_ops)
             .filter(|&oi| sc.selected[oi] == sc.gen)
             .collect();
@@ -978,9 +1025,9 @@ fn relaxed_extract(
         // charges even mover-covered preconditions (correction 2 off);
         // `FF_NUMPRE_NOSUM=1` selects first-wins instead of accumulating
         // (correction 1 off). Both together ≡ NODAMP.
-        let damp = std::env::var("FF_NUMPRE_NODAMP").is_err();
-        let skip_half = damp && std::env::var("FF_NUMPRE_NOSKIP").is_err();
-        let sum_half = damp && std::env::var("FF_NUMPRE_NOSUM").is_err();
+        let damp = !sc.hatch.nodamp;
+        let skip_half = damp && !sc.hatch.noskip;
+        let sum_half = damp && !sc.hatch.nosum;
         let mut charges: Vec<(usize, i32)> = Vec::new();
         for oi in &selected_ops {
             for np in task.pre_num.slice(*oi) {
@@ -990,7 +1037,8 @@ fn relaxed_extract(
                 if skip_half && selected_mover_exists(task, &selected_ops, np, fv, def) {
                     continue;
                 }
-                let Some((ai, reps)) = numeric_achiever(task, np, fv, def, &sc.op_stamp, sc.gen)
+                let Some((ai, reps)) =
+                    numeric_achiever(task, np, fv, def, &sc.op_stamp, sc.gen, sc.hatch.no_numh)
                 else {
                     continue;
                 };
@@ -1038,12 +1086,8 @@ fn relaxed_extract(
         // `FF_NO_NUMPRE_CHAIN=1` restores the one-level charge; the
         // do-not-give-back pins are fo-sailing i8's fixture pair
         // (tests/numpre.rs) and the sailing/watering unit pins here.
-        if sum_half && std::env::var("FF_NO_NUMPRE_CHAIN").is_err() {
-            let depth_cap: usize = std::env::var("FF_NUMPRE_DEPTH")
-                .ok()
-                .and_then(|v| v.trim().parse().ok())
-                .filter(|&n| n > 0)
-                .unwrap_or(4);
+        if sum_half && !sc.hatch.no_chain {
+            let depth_cap: usize = sc.hatch.depth_cap;
             let mut chained: Vec<usize> = Vec::new();
             let mut frontier: Vec<(usize, usize)> =
                 charges.iter().map(|&(ai, _)| (ai, 1)).collect();
@@ -1063,7 +1107,7 @@ fn relaxed_extract(
                         continue;
                     }
                     let Some((aj, reps)) =
-                        numeric_achiever(task, np, fv, def, &sc.op_stamp, sc.gen)
+                        numeric_achiever(task, np, fv, def, &sc.op_stamp, sc.gen, sc.hatch.no_numh)
                     else {
                         continue;
                     };
@@ -1093,6 +1137,24 @@ fn relaxed_extract(
         }
     }
 
+    // The CONSUMPTION charge (0.29 Lane 2): the relaxation drops deletes,
+    // and a `decrease` is a delete on a number -- so a relaxed plan of five
+    // drives at 8 energy each reads "energy >= 8" against a stock of 10 and
+    // is satisfied, and nothing in h ever says the rover must recharge. On
+    // the compressed rovers-metric-time the search's best h reached 11 and
+    // sat there for 900k evaluations: every state with the same drives left
+    // read the same h whatever its energy, so spending the resource cost
+    // nothing and refilling it bought nothing. Sum what the selected plan
+    // SPENDS of every fluent its own preconditions read from below, against
+    // the stock in THIS state plus what the plan already puts back; a
+    // deficit prices its best raiser (`numeric_achiever`, the same pricing
+    // the pre_num charge uses) for ceil(deficit / per-firing) firings. A
+    // task whose relaxed plan spends nothing it reads is byte-identical.
+    // `FF_NO_CONSUME=1` restores the blind h.
+    if task.charge_pre_num && !task.pre_num.flat.is_empty() && !sc.hatch.no_consume {
+        consumption_charge(task, sc, bits, fv, def, &mut count, &mut head);
+    }
+
     // The h-surgery end gate (0.21 Phase 8 probe, opt-in FF_H_ENDGATE=1):
     // h^FF pays for a snap-START the moment it fires while the interval
     // delivers nothing until its END lands — the start-credit plateau (TMS's
@@ -1118,7 +1180,29 @@ fn relaxed_extract(
     Some(count)
 }
 
-/// Shortcut: point the range-check at the task's own goal, no detours.
+/// The relaxed plan's ops toward an arbitrary subgoal (0.29 Lane 1): which
+/// ops the extraction SELECTED, ascending. `None` is a relaxed dead end. The
+/// polish reads what a candidate's relaxed plan needs so it can forbid the
+/// rest of what a held preference keeps false.
+#[allow(clippy::too_many_arguments)]
+pub fn relaxed_plan_ops(
+    task: &PackedTask,
+    sc: &mut Scratch,
+    bits: &[u64],
+    fv: &[f64],
+    def: &[bool],
+    goal_pos: &[u32],
+    goal_num: &[NumPre],
+) -> Option<Vec<usize>> {
+    relaxed_to(task, sc, bits, fv, def, goal_pos, goal_num)?;
+    Some(
+        (0..task.n_ops)
+            .filter(|&oi| sc.selected[oi] == sc.gen)
+            .collect(),
+    )
+}
+
+/// Convenience: relaxed-plan heuristic toward the task's own goal.
 pub fn relaxed(
     task: &PackedTask,
     sc: &mut Scratch,
@@ -1129,10 +1213,10 @@ pub fn relaxed(
     relaxed_to(task, sc, bits, fv, def, &task.goal_pos, &task.goal_num)
 }
 
-/// Range-check plus the helpful-action manifest — relaxed-plan ops already
-/// live in this state. Enforced hill-climbing reads it to narrow which
-/// moves it bothers expanding. `None` means dead end at this range. Op ids
-/// come back in fixed order — the order the relaxed plan picked them.
+/// Relaxed-plan heuristic plus the FF helpful-action set (relaxed-plan ops
+/// applicable in this state). Used by enforced hill-climbing to restrict
+/// expansion. None == relaxed dead end. The returned op ids are in a
+/// deterministic order (relaxed-plan selection order).
 pub fn relaxed_helpful(
     task: &PackedTask,
     sc: &mut Scratch,
@@ -1230,15 +1314,15 @@ pub fn relaxed_helpful(
     Some((h, helpful))
 }
 
-/// Fallback net when the primary pick comes up empty (0.11 Phase 2): grab
-/// every truly-applicable op whose ADD lands a fact some relaxed-plan op is
-/// still owed — a positive precondition not yet true in this state. Only
-/// good for the instant right after a `relaxed_to`/`relaxed_helpful` call on
-/// the SAME state — it reads `sc.selected` at the current clock tick. The
-/// temporal path leans on this when the strict helpful set turns up nothing:
-/// its relaxed plans often route through END ops the agenda fires rather
-/// than chooses, and the Start-only filter was starving the pruned pass into
-/// full scans (storage/model-train: stored helpful averaged 0.0).
+/// Lax preferred-operator fallback (0.11 Phase 2): really-applicable ops
+/// whose ADD achieves a fact some relaxed-plan op still NEEDS (a positive
+/// precondition not true in this state). Valid immediately after a
+/// `relaxed_to`/`relaxed_helpful` call on the SAME state (reads
+/// `sc.selected` at the current generation). The temporal path uses it when
+/// the strict helpful set filters to nothing — its relaxed plans often lead
+/// through END ops (fired by the agenda, not chosen), and the Start-only
+/// filter starved the pruned pass into full scans (storage/model-train:
+/// stored helpful averaged 0.0).
 pub fn helpful_needed_adders(
     task: &PackedTask,
     sc: &Scratch,
@@ -1296,6 +1380,32 @@ pub fn extraction_need_facts(sc: &Scratch) -> Vec<(u32, u32)> {
         .collect()
 }
 
+/// The relaxed plan in LAYER ORDER (0.31 Lane D, `redblack.rs`): every op
+/// the last extraction SELECTED, sorted by its RPG op layer, ties by op
+/// id — a sequence that is executable under the delete relaxation from
+/// the evaluated state (an op's preconditions all sit at lower fact
+/// layers, so their selected achievers sit at lower op layers). The
+/// red-black repair walks exactly this. Valid immediately after a
+/// `relaxed_to`/`relaxed_helpful` call on the SAME state (the
+/// `extraction_need_facts` contract); a selected op is always stamped
+/// this generation (`achiever` and the numeric achievers require it), so
+/// its layer is live. Read-only.
+pub fn selected_in_layer_order(task: &PackedTask, sc: &Scratch) -> Vec<u32> {
+    let mut ops: Vec<(u32, u32)> = (0..task.n_ops)
+        .filter(|&oi| sc.selected[oi] == sc.gen)
+        .map(|oi| {
+            let layer = if sc.op_stamp[oi] == sc.gen {
+                sc.op_layer[oi]
+            } else {
+                INF
+            };
+            (layer, oi as u32)
+        })
+        .collect();
+    ops.sort_unstable();
+    ops.into_iter().map(|(_, oi)| oi).collect()
+}
+
 // ARCHAEOLOGY (0.23 Phase 1): `extraction_selected_pre_num` — the
 // FF_NOV_NUMFEAT rider's read-out (0.22 Phase 5B lever 4) — lived here
 // and left with the rider: the flag was opt-in, no sweep ever armed it,
@@ -1326,10 +1436,121 @@ pub fn relaxed_plan_cost(
     Some(selected_increase_sum(task, sc, fv, def, cost_fluent))
 }
 
-/// Tally of `increase cost_fluent` amounts across the ops SELECTED by the
-/// last extraction sitting in `sc` — good until the next reset scrubs it —
-/// each priced against this state's readings. Ops count once, set semantics,
-/// so a plan forced to repeat an op reads under its real price.
+/// Summed `increase cost_fluent` amounts of the ops SELECTED by the last
+/// relaxed-plan extraction left in `sc` (valid until the next reset), each
+/// evaluated against this state's fluent values. Ops count once (set
+/// semantics) — an underestimate when a plan must repeat an op.
+/// The consumption charge (0.29 Lane 2); see the call site in
+/// `relaxed_extract` for why. Stock fluents are those some SELECTED op reads
+/// with a lower-bound comparison on the bare fluent (`(>= (energy) 8)`); the
+/// spend is every selected op's evaluable `decrease` of it, times the op's
+/// charged repetitions; the plan's own evaluable `increase`s (charged raisers
+/// included -- they are selected ops by now) come off the bill. A deficit is
+/// priced as a synthetic `fluent >= stock + deficit` through
+/// `numeric_achiever`; a raiser already in the plan is charged its extra
+/// repetitions without re-selecting it, a new one is selected and its
+/// preconditions chased like any charge.
+#[allow(clippy::too_many_arguments)]
+fn consumption_charge(
+    task: &PackedTask,
+    sc: &mut Scratch,
+    bits: &[u64],
+    fv: &[f64],
+    def: &[bool],
+    count: &mut i32,
+    head: &mut usize,
+) {
+    let selected_ops: Vec<usize> = (0..task.n_ops)
+        .filter(|&oi| sc.selected[oi] == sc.gen)
+        .collect();
+    // (fluent, spent, gained, read-from-below)
+    let mut ledger: Vec<(u32, f64, f64, bool)> = Vec::new();
+    let entry = |ledger: &mut Vec<(u32, f64, f64, bool)>, f: u32| -> usize {
+        match ledger.iter().position(|e| e.0 == f) {
+            Some(i) => i,
+            None => {
+                ledger.push((f, 0.0, 0.0, false));
+                ledger.len() - 1
+            }
+        }
+    };
+    for &oi in &selected_ops {
+        for np in task.pre_num.slice(oi) {
+            if let (NExpr::Fluent(f), NExpr::Num(_), CompOp::Ge | CompOp::Gt) =
+                (&np.lhs, &np.rhs, np.op)
+            {
+                let i = entry(&mut ledger, *f);
+                ledger[i].3 = true;
+            }
+        }
+        let reps = sc.sel_reps[oi].max(1) as f64;
+        // A decrease is spending even where the op moves the same amount
+        // into another fluent. 0.30 Lane 2b built the opposite rule (a
+        // "transfer" is not billed) and withdrew it: an unload depletes the
+        // truck's content whatever the depot gains, and billing it is what
+        // prices the load before it -- the gradient the delete relaxation
+        // cannot see. With that rule on, sugar i16, hydropower i11 and
+        // markettrader i1 went from 1-9 s solves to misses at the wall
+        // (`benchmarks/probes-0.30/lane2b/lost.tsv`).
+        for ne in task.num_eff.slice(oi) {
+            let Some(v) = ne.value.eval(fv, def) else {
+                continue;
+            };
+            match ne.op {
+                AssignOp::Decrease if v > 0.0 => {
+                    let i = entry(&mut ledger, ne.target);
+                    ledger[i].1 += v * reps;
+                }
+                AssignOp::Increase if v > 0.0 => {
+                    let i = entry(&mut ledger, ne.target);
+                    ledger[i].2 += v * reps;
+                }
+                _ => {}
+            }
+        }
+    }
+    for (f, spent, gained, read) in ledger {
+        if !read || spent <= 0.0 || !def[f as usize] {
+            continue;
+        }
+        let stock = fv[f as usize];
+        let deficit = spent - gained - stock;
+        if deficit <= 1e-9 {
+            continue;
+        }
+        let np = NumPre {
+            lhs: NExpr::Fluent(f),
+            op: CompOp::Ge,
+            rhs: NExpr::Num(stock + deficit),
+        };
+        let Some((ai, reps)) =
+            numeric_achiever(task, &np, fv, def, &sc.op_stamp, sc.gen, sc.hatch.no_numh)
+        else {
+            continue;
+        };
+        if sc.selected[ai] == sc.gen {
+            // Already in the plan: the extra firings are owed, its
+            // preconditions are queued already.
+            *count = count.saturating_add(reps.max(1));
+            sc.sel_reps[ai] = sc.sel_reps[ai].saturating_add(reps.max(1));
+            continue;
+        }
+        select(task, sc, ai, reps, count);
+        while *head < sc.queue.len() {
+            let f2 = sc.queue[*head] as usize;
+            *head += 1;
+            if bitset::test(bits, f2) {
+                continue;
+            }
+            if let Some(o2) = achiever(task, &sc.op_layer, &sc.op_stamp, sc.gen, &sc.fact_layer, f2)
+            {
+                select(task, sc, o2, 1, count);
+                queue_cond_for(task, sc, o2, f2);
+            }
+        }
+    }
+}
+
 fn selected_increase_sum(
     task: &PackedTask,
     sc: &Scratch,
@@ -1353,12 +1574,12 @@ fn selected_increase_sum(
     cost
 }
 
-/// Cost-augmented reading: relaxed-plan LENGTH plus the tallied `increase
-/// cost_fluent` across selected ops — "cost + 1 per action," so a search
-/// steered by it favors cheap achievers while zero-cost stretches still
-/// carry a distance signal (a pure-cost h goes flat the moment remaining
-/// moves are free). Units run cost+steps; callers weight it like any h.
-/// `None` reads as dead end.
+/// Cost-augmented relaxed-plan heuristic: relaxed-plan LENGTH plus the summed
+/// `increase cost_fluent` of the selected ops — the "cost + 1 per action"
+/// shape, so search guided by it prefers cheap achievers while zero-cost
+/// regions still keep a distance gradient (a pure-cost h flatlines wherever
+/// remaining actions are free). Units are cost+steps; callers weight it like
+/// any h. None == relaxed dead end.
 #[allow(clippy::too_many_arguments)]
 pub fn relaxed_costed(
     task: &PackedTask,
@@ -1375,8 +1596,8 @@ pub fn relaxed_costed(
     Some(count.saturating_add(cost.min(1e9).round() as i32))
 }
 
-/// Earliest-layer op that lands fact `f` — the doctrine is earliest achiever
-/// wins. Pulls from the precomputed add-by-fact index, no full-op scan.
+/// Lowest-layer op that adds fact `f` (FF prefers earliest achievers).
+/// Uses the precomputed add-by-fact index instead of scanning all ops.
 fn achiever(
     task: &PackedTask,
     op_layer: &[u32],
@@ -1391,7 +1612,7 @@ fn achiever(
     }
     let mut best = None;
     let mut best_layer = INF;
-    for &oi in task.add_by_fact.slice(f) {
+    for oi in task.achievers(f) {
         let oi = oi as usize;
         if op_stamp[oi] == gen && op_layer[oi] < fl && op_layer[oi] < best_layer {
             best_layer = op_layer[oi];
@@ -1401,9 +1622,9 @@ fn achiever(
     best
 }
 
-/// When fact `f` only lands through op `oi`'s CONDITIONAL effect — no clean
-/// unconditional add — flag that effect's trigger facts as extra subgoals so
-/// the relaxed plan doesn't skip the cost of earning the condition.
+/// When fact `f` is achieved by op `oi` through a CONDITIONAL effect (not an
+/// unconditional add), queue that effect's positive condition facts as extra
+/// subgoals so the relaxed plan accounts for establishing the condition.
 fn queue_cond_for(task: &PackedTask, sc: &mut Scratch, oi: usize, f: usize) {
     if task.add.slice(oi).iter().any(|&x| x as usize == f) {
         return; // unconditional add — nothing extra
@@ -1435,12 +1656,13 @@ fn queue_cond_for(task: &PackedTask, sc: &mut Scratch, oi: usize, f: usize) {
     }
 }
 
-/// Draft op `oi` (×`reps`) into the relaxed plan and flag its preconditions.
+/// Select op `oi` (×`reps`) into the relaxed plan and queue its preconditions.
 fn select(task: &PackedTask, sc: &mut Scratch, oi: usize, reps: i32, count: &mut i32) {
     if sc.selected[oi] == sc.gen {
         return;
     }
     sc.selected[oi] = sc.gen;
+    sc.sel_reps[oi] = reps.max(1);
     // a selected op applicable in the current state (layer 0) is a helpful action.
     if sc.op_stamp[oi] == sc.gen && sc.op_layer[oi] == 0 {
         sc.helpful.push(oi as u32);
@@ -1524,8 +1746,9 @@ fn numeric_achiever_linear(
     def: &[bool],
     op_stamp: &[u32],
     gen: u32,
+    no_numh: bool,
 ) -> Option<(usize, i32)> {
-    if std::env::var("FF_NO_NUMH").is_ok() {
+    if no_numh {
         return None;
     }
     let mut coeffs: Vec<(u32, f64)> = Vec::new();
@@ -1561,6 +1784,9 @@ fn numeric_achiever_linear(
         return None; // already satisfiable-side; the caller's eval said no, stay silent
     }
     let mut best: Option<(usize, i32)> = None;
+    // The best mover whose one firing does not pass an `=` goal's point
+    // (0.30 Lane 2b): preferred over `best` for Eq when it exists.
+    let mut best_exact: Option<(usize, i32)> = None;
     let mut seen_ops: Vec<u32> = Vec::new();
     for &(f, _) in &coeffs {
         for &oi in task.neff_by_fluent.slice(f as usize) {
@@ -1590,6 +1816,14 @@ fn numeric_achiever_linear(
             } else {
                 -combo_delta
             };
+            // An EQUALITY goal is not achieved by overshooting it (0.30 Lane
+            // 2b): on ztalloc i12 at (4096, 1, 1, 1, 1) the sum's gap of 169
+            // was priced by one more `DOUBLE R1` -- delta 4,096 -- and every
+            // near-goal state read h = 1 on both arms of the charge. A raiser
+            // whose one firing passes the point is not a raiser for `=`; the
+            // smallest-delta mover prices the gap honestly (`DOUBLE R2` at
+            // 1: 169 firings), a gradient toward growing the other
+            // registers. Ge/Gt keep the fastest mover, as before.
             if toward > 1e-9 && combo_delta.is_finite() {
                 let reps = ((gap / toward).ceil() as i32).max(1);
                 if best
@@ -1598,10 +1832,38 @@ fn numeric_achiever_linear(
                 {
                     best = Some((oi as usize, reps));
                 }
+                // The non-overshooting movers for an `=` goal, ranked the
+                // same way. Preferred below when one exists; the fastest
+                // mover stays the fallback -- the first version of this
+                // rule skipped overshooting movers outright and left
+                // rovers-metric-time i28 with no mover at all (a relaxed
+                // dead end on both arms, 0/3 where 3/3).
+                if np.op == CompOp::Eq
+                    && toward <= gap + 1e-9
+                    && best_exact
+                        .map(|(bo, r)| reps < r || (reps == r && (oi as usize) < bo))
+                        .unwrap_or(true)
+                {
+                    best_exact = Some((oi as usize, reps));
+                }
             }
         }
     }
-    best
+    // An EQUALITY goal is not achieved by overshooting it: on ztalloc i12
+    // at (4096, 1, 1, 1, 1) the sum's gap of 169 was priced by one more
+    // `DOUBLE R1` (delta 4,096) and every near-goal state read h = 1 on
+    // both arms of the charge; `DOUBLE R2` at delta 1 prices it as 169
+    // firings, a gradient toward growing the other registers. The fastest
+    // mover remains the answer when no mover can land on the point.
+    // `FF_NO_EQ_EXACT=1` restores the fastest mover for `=` goals too (the
+    // bisect hatch for petri-net 9_1 and its kind); read once per process.
+    static NO_EQ_EXACT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let no_eq_exact = *NO_EQ_EXACT.get_or_init(|| std::env::var("FF_NO_EQ_EXACT").is_ok());
+    if np.op == CompOp::Eq && !no_eq_exact {
+        best_exact.or(best)
+    } else {
+        best
+    }
 }
 
 /// Does any ALREADY-SELECTED op move `np`'s linear combination toward
@@ -1677,14 +1939,15 @@ fn numeric_achiever(
     def: &[bool],
     op_stamp: &[u32],
     gen: u32,
+    no_numh: bool,
 ) -> Option<(usize, i32)> {
     let target = match &np.lhs {
         NExpr::Fluent(i) => *i,
-        _ => return numeric_achiever_linear(task, np, fv, def, op_stamp, gen),
+        _ => return numeric_achiever_linear(task, np, fv, def, op_stamp, gen, no_numh),
     };
     let want = match &np.rhs {
         NExpr::Num(n) => *n,
-        _ => return numeric_achiever_linear(task, np, fv, def, op_stamp, gen),
+        _ => return numeric_achiever_linear(task, np, fv, def, op_stamp, gen, no_numh),
     };
     let cur = if def[target as usize] {
         fv[target as usize]
@@ -1991,6 +2254,78 @@ mod tests {
         let far = DRAIN_PRB.replace("(= (energy) 5)", "(= (energy) -92)");
         let task = task_of(&dom, &far);
         assert_eq!(goal_layers_init(&task), RpgExit::GoalAt(100));
+    }
+
+    // ---- 0.29 Lane 2: the plan's spend is charged against the stock ----
+
+    /// Four drives down a corridor at 8 energy each, a recharge worth 8, a
+    /// stock of 24: the relaxed plan spends 32, so one recharge is owed and
+    /// h(init) = 4 + 1. With 8 in the tank the same four drives owe three.
+    /// Before the charge both read 4 -- the plateau every state with the
+    /// same drives left sat on, whatever its energy.
+    const DRIVE_DOM: &str = "(define (domain drive)
+      (:requirements :fluents)
+      (:predicates (at1) (at2) (at3) (at4) (at5) (sun))
+      (:functions (energy))
+      (:action d1 :parameters () :precondition (and (at1) (>= (energy) 8))
+        :effect (and (at2) (not (at1)) (decrease (energy) 8)))
+      (:action d2 :parameters () :precondition (and (at2) (>= (energy) 8))
+        :effect (and (at3) (not (at2)) (decrease (energy) 8)))
+      (:action d3 :parameters () :precondition (and (at3) (>= (energy) 8))
+        :effect (and (at4) (not (at3)) (decrease (energy) 8)))
+      (:action d4 :parameters () :precondition (and (at4) (>= (energy) 8))
+        :effect (and (at5) (not (at4)) (decrease (energy) 8)))
+      (:action recharge :parameters () :precondition (sun)
+        :effect (increase (energy) 8)))";
+    const DRIVE_PRB: &str = "(define (problem drv) (:domain drive)
+      (:init (at1) (sun) (= (energy) 24)) (:goal (at5)))";
+
+    #[test]
+    fn the_plan_pays_for_what_it_spends() {
+        let _g = DAMP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let task = task_of(DRIVE_DOM, DRIVE_PRB);
+        assert_eq!(
+            h_init(&task),
+            Some(5),
+            "4 drives + 1 recharge for the 8 short"
+        );
+        let low = task_of(
+            DRIVE_DOM,
+            &DRIVE_PRB.replace("(= (energy) 24)", "(= (energy) 8)"),
+        );
+        assert_eq!(
+            h_init(&low),
+            Some(7),
+            "4 drives + 3 recharges for the 24 short"
+        );
+        let full = task_of(
+            DRIVE_DOM,
+            &DRIVE_PRB.replace("(= (energy) 24)", "(= (energy) 40)"),
+        );
+        assert_eq!(
+            h_init(&full),
+            Some(4),
+            "nothing owed: byte-identical to the blind h"
+        );
+        std::env::set_var("FF_NO_CONSUME", "1");
+        let blind = (h_init(&task), h_init(&low));
+        std::env::remove_var("FF_NO_CONSUME");
+        assert_eq!(blind, (Some(4), Some(4)), "the hatch restores the plateau");
+    }
+
+    /// A raiser the plan already selected (for a goal gap) is charged its
+    /// extra firings, not re-selected: stock 0, a goal `energy >= 8` prices
+    /// one recharge, and the four drives' 32 on top of the 8 owe four more.
+    #[test]
+    fn a_selected_raiser_is_charged_its_extra_firings() {
+        let _g = DAMP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prb = DRIVE_PRB
+            .replace("(= (energy) 24)", "(= (energy) 0)")
+            .replace("(:goal (at5))", "(:goal (and (at5) (>= (energy) 8)))");
+        let task = task_of(DRIVE_DOM, &prb);
+        // 4 drives + 1 (goal gap 8) + 4 (32 spent, 8 put back, 0 in stock -> 24 short + 8 goal... )
+        // the goal's recharge is in the plan with reps 1 (gained 8); spent 32 - gained 8 - stock 0 = 24 -> 3 more
+        assert_eq!(h_init(&task), Some(8));
     }
 
     // ---- 0.22 Phase 4 L0: the numeric-admissible layer bound + audit ----

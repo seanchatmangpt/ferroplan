@@ -83,6 +83,16 @@ use std::time::{Duration, Instant};
 /// How often the supervisor wakes to check budgets and control messages.
 const TICK: Duration = Duration::from_millis(250);
 
+/// How often, inside a tick, the supervisor looks for the child's exit
+/// (0.32 Phase 0.7). Through 0.31 the exit was noticed only on the tick, so
+/// every `wall` was rounded UP to the next 250 ms: nothing on a 60 s row,
+/// and the whole signal on the ~0.3 s canary -- its readings sat on 0.51 /
+/// 0.76 / 1.01 s, and when the box drifted across a tick edge on
+/// 2026-11-25 (by 2 % or by 2x: it could not tell) the canary read 1.5x, the cut31 re-sweep ran 13 %
+/// clean and the cycle lost its row claim to it. A `wait4(WNOHANG)` every
+/// 2 ms is nothing beside a planner.
+const REAP_POLL: Duration = Duration::from_millis(2);
+
 /// A monotonic gap this much larger than a tick means the machine slept.
 /// Nothing else pauses a running supervisor for whole seconds.
 const SLEEP_GAP: Duration = Duration::from_secs(5);
@@ -133,6 +143,12 @@ pub struct RunOutcome {
     /// read as nanoseconds, 41.67x low. Every `cpu_ms` written before this
     /// field existed carries that error; `cpu_instrument` says which.
     pub cpu_ms: u64,
+    /// The child's peak resident set from the same `wait4(2)` rusage
+    /// (`ru_maxrss`; bytes on Darwin, KiB on Linux -- normalised to bytes
+    /// here). The TRUE peak, where the watchdog's `peak_rss` is a sample:
+    /// two cut28 rows banked as solved at 4.5 and 5.9 GB under a 6 GB cap
+    /// had peaked at 6.6 and 6.4 (0.29 Phase 0.4).
+    pub max_rss_bytes: Option<u64>,
     /// `"wait4"`. Rows written by the R1 runner have no instrument stamp and
     /// are treated as CPU-unknown by the referee.
     pub cpu_instrument: &'static str,
@@ -287,7 +303,20 @@ pub fn run<P: Platform>(
             break r;
         }
 
-        std::thread::sleep(TICK);
+        // Sleep the tick out in slices, leaving the moment the child does.
+        let tick_end = Instant::now() + TICK;
+        let mut gone = None;
+        while gone.is_none() {
+            let left = tick_end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            std::thread::sleep(left.min(REAP_POLL));
+            gone = reap(pid)?;
+        }
+        if let Some(r) = gone {
+            break r;
+        }
         let tick_now = Instant::now();
 
         // A monotonic gap far larger than the tick means the machine slept.
@@ -386,6 +415,12 @@ pub fn run<P: Platform>(
     let wall = start.elapsed();
     let effective = wall.saturating_sub(suspended);
     let cpu_ms = timeval_us(&rusage.ru_utime).saturating_add(timeval_us(&rusage.ru_stime)) / 1000;
+    let max_rss_bytes = {
+        let raw = rusage.ru_maxrss as i128;
+        // Darwin reports bytes; Linux (and the BSDs) kilobytes.
+        let scale: i128 = if cfg!(target_os = "macos") { 1 } else { 1024 };
+        (raw > 0).then(|| (raw * scale) as u64)
+    };
 
     let stdout = String::from_utf8_lossy(&out_h.join().unwrap_or_default()).into_owned();
     let stderr = String::from_utf8_lossy(&err_h.join().unwrap_or_default()).into_owned();
@@ -393,6 +428,7 @@ pub fn run<P: Platform>(
     Ok(RunOutcome {
         stdout,
         stderr,
+        max_rss_bytes,
         exit_code: status.code(),
         term_signal: signal_of(&status),
         killed,

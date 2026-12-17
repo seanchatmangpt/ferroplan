@@ -1,19 +1,18 @@
-//! The grounded task, stripped for the run: Structure-of-Arrays / CSR, bitset
-//! state. No struct-per-op padding, no pointer chasing.
+//! Data-oriented grounded task (Structure-of-Arrays / CSR) and bitset state.
 //!
-//! Operators live column-wise in CSR arrays (`flat` + `off`), not a `Vec` of
-//! structs — so the hot loops (applicability, successor gen, heuristic
-//! relaxation) burn straight through contiguous memory and split clean
-//! across threads over one shared, immutable task.
+//! Operators are stored column-wise in CSR arrays (`flat` + `off`) rather than
+//! as a `Vec` of structs, so the hot loops (applicability, successor generation,
+//! heuristic relaxation) stream contiguous memory and parallelise cleanly over
+//! immutable shared task data.
 
 use crate::bitset;
 use crate::types::{eval_numpre, AssignOp, NumEff, NumPre};
 use std::sync::Arc;
 
-/// A trip-wire: ADL conditional effect `(when condition effect)`. Check the
-/// source state — if `cond_pos` are lit, `cond_neg` are dark, `cond_num`
-/// clears — the charge goes off: `add`/`del`/`num` fire, alongside the
-/// unconditional effects, all read off the SAME source-state snapshot.
+/// A grounded ADL conditional effect `(when condition effect)`: if `cond_pos`
+/// hold, `cond_neg` are absent, and `cond_num` are satisfied IN THE SOURCE STATE,
+/// then `add`/`del`/`num` are applied (simultaneously with the unconditional
+/// effects, all evaluated against the source state).
 #[derive(Clone, Debug, Default)]
 pub struct CondEff {
     pub cond_pos: Vec<u32>,
@@ -24,10 +23,9 @@ pub struct CondEff {
     pub num: Vec<NumEff>,
 }
 
-/// Compressed-sparse-row rig: item `i` claims `flat[off[i]..off[i+1]]`.
-/// `Arc`-backed since 0.13 — a [`PackedTask`] clone shares the payload, no
-/// re-copy. N sessions riding one world pay for one grounding, not N
-/// (`Session::fork`).
+/// Compressed-sparse-row container: item `i` owns `flat[off[i]..off[i+1]]`.
+/// `Arc`-backed since 0.13 so a [`PackedTask`] clone shares the payload —
+/// N sessions over one world cost one grounding, not N (`Session::fork`).
 #[derive(Debug)]
 pub struct Csr<T> {
     pub flat: Arc<[T]>,
@@ -50,7 +48,7 @@ impl<T> Csr<T> {
     }
 }
 
-/// Row-by-row assembler: bolt on one row, offsets keep pace.
+/// Builder that appends one row at a time, tracking offsets.
 pub struct CsrBuilder<T> {
     pub flat: Vec<T>,
     pub off: Vec<u32>,
@@ -108,19 +106,61 @@ pub fn build_succ(pre_pos: &Csr<u32>, n_facts: usize, n_ops: usize) -> (Csr<u32>
 
 /// The grounded planning task in data-oriented form.
 ///
-/// `Clone` runs CHEAP by design (0.13 Phase 2): the grounded payload —
-/// operator CSR columns, names, achiever indexes, the monitor block — sits
-/// behind `Arc`, shared across every clone. Only the thin per-clone slice
-/// (live facts/fluents, goal, fluent relevance) actually gets copied.
-/// `Session::fork` spins up a whole population of minds over ONE world this
-/// way — no re-grounding tax per instance.
+/// `Clone` is CHEAP by design (0.13 Phase 2): the grounded payload — operator
+/// CSR columns, names, achiever indexes, the monitor block — sits behind `Arc`
+/// and is shared by every clone; only the small per-clone state (current
+/// facts/fluents, goal, fluent relevance) is copied. `Session::fork` builds a
+/// population of minds over ONE world this way.
+/// The merged, deduplicated achiever walk behind [`PackedTask::achievers`]:
+/// two ascending op-id lists, yielded in ascending order, an op in both
+/// yielded once. (The pre-0.29 buckets held such an op twice.)
+pub struct Achievers<'a> {
+    own: &'a [u32],
+    shared: &'a [u32],
+}
+
+impl Iterator for Achievers<'_> {
+    type Item = u32;
+    #[inline]
+    fn next(&mut self) -> Option<u32> {
+        let v = match (self.own.first(), self.shared.first()) {
+            (Some(&a), Some(&b)) => a.min(b),
+            (Some(&a), None) => a,
+            (None, Some(&b)) => b,
+            (None, None) => return None,
+        };
+        // Past every copy of `v` in both lists: an op whose own add and own
+        // conditional add both name the fact sits twice in its own row.
+        while self.own.first() == Some(&v) {
+            self.own = &self.own[1..];
+        }
+        while self.shared.first() == Some(&v) {
+            self.shared = &self.shared[1..];
+        }
+        Some(v)
+    }
+}
+
+/// The [`PackedTask::comp_facts`] bitset: the complementary facts are the
+/// ones the grounder named `(NOT (...))` -- `not` is reserved, so no declared
+/// predicate displays that way.
+pub(crate) fn comp_facts_of(fact_names: &[String], words: usize) -> Arc<[u64]> {
+    let mut bits = vec![0u64; words];
+    for (i, n) in fact_names.iter().enumerate() {
+        if n.starts_with("(NOT (") {
+            bitset::set(&mut bits, i);
+        }
+    }
+    bits.into()
+}
+
 #[derive(Clone)]
 pub struct PackedTask {
     pub n_facts: usize,
     pub words: usize,
     pub n_ops: usize,
 
-    /// Per-op call sign for the plan readout, e.g. `WALK A0 P0 P1`.
+    /// Per-op pretty name for the plan line, e.g. `WALK A0 P0 P1`.
     pub op_display: Arc<[String]>,
 
     pub pre_pos: Csr<u32>,
@@ -140,31 +180,37 @@ pub struct PackedTask {
     pub del: Csr<u32>,
     pub pre_num: Csr<NumPre>,
     pub num_eff: Csr<NumEff>,
-    /// Per-op ADL conditional effects — dark, empty rows for the plain
-    /// STRIPS/numeric jobs.
+    /// Per-op ADL conditional effects (empty for the common STRIPS/numeric case).
     pub cond: Csr<CondEff>,
-    /// The SHARED monitor block (0.8 Phase 2, docs/roadmap-0.8.md):
-    /// trajectory-monitor transitions grounded ONCE, then patched in — after
-    /// the op's own `cond` row, same 0.7 tail order — for every op flagged
-    /// live in [`Self::monitored`]. Dark on every constraint-free task. Read
-    /// per-op conditional effects through [`Self::cond_effs`] only — never
-    /// crack `cond` open alone.
+    /// The SHARED monitor conditional-effect block (0.8 Phase 2,
+    /// docs/roadmap-0.8.md): trajectory-monitor transitions ground ONCE and
+    /// applied — after the op's own `cond` row, matching the 0.7 suffix
+    /// order — by every op whose [`Self::monitored`] bit is set. Empty on
+    /// every constraint-free task. Iterate per-op conditional effects
+    /// through [`Self::cond_effs`], never `cond` alone.
     pub shared_cond: Arc<[CondEff]>,
-    /// Per-op tripwire: does this one carry [`Self::shared_cond`]? Live for
-    /// ops grounded off actions with the monitor block; dark for the
+    /// Per-op: does this op apply [`Self::shared_cond`]? Set for ops
+    /// grounded from actions carrying the monitor block; false for the
     /// synthetic bookkeeping ops (P3*, TRAJ-END, REACH-GOAL).
     pub monitored: Arc<[bool]>,
 
-    /// fact id -> ops that light it up (achiever lookup — skips the O(n_ops)
-    /// crawl).
+    /// fact id -> ops that add it by their OWN effects (unconditional and
+    /// conditional). The shared monitor block's adds are NOT in here (0.29
+    /// Lane 4): they belong to every monitored op, and one entry per op per
+    /// monitor add was ops x monitors wide -- hundreds of millions of `u32`
+    /// on storage-complex, the `mem-cap` class there. Read achievers through
+    /// [`Self::achievers`], which merges the two.
     pub add_by_fact: Csr<u32>,
-    /// fluent id -> ops carrying a numeric hit on it (numeric-achiever
-    /// lookup).
+    /// fact id -> is it added by some member of [`Self::shared_cond`]? Such a
+    /// fact's achievers are every op in [`Self::monitored_ops`], virtually.
+    pub shared_add: Arc<[bool]>,
+    /// The ops whose [`Self::monitored`] bit is set, ascending.
+    pub monitored_ops: Arc<[u32]>,
+    /// fluent id -> ops with a numeric effect on it (numeric-achiever lookup).
     pub neff_by_fluent: Csr<u32>,
-    /// fluent id -> flagged live by some numeric precondition or goal
-    /// (widening filter).
+    /// fluent id -> read by some numeric precondition or goal (widening filter).
     pub relevant_fluent: Vec<bool>,
-    /// the live fluent ids, sorted — the compact `state_key` value vector.
+    /// the relevant fluent ids (sorted) — the compact `state_key` value vector.
     pub rel_fluents: Vec<u32>,
 
     pub init_bits: Vec<u64>,
@@ -203,8 +249,12 @@ pub struct PackedTask {
     pub trpg: Option<Arc<crate::heuristic::TrpgInfo>>,
 
     pub fact_names: Arc<[String]>,
-    /// fluent id -> display string `(NAME ARGS)` for metric/cost-fluent
-    /// lookup.
+    /// Bitset over facts: is this a complementary `(NOT (p))` fact of the
+    /// negative-precondition compilation? [`Self::apply`] reads it to keep a
+    /// complement honest when a delete and an add of `p` fire from different
+    /// scopes of one op (0.31: add wins, so the complement must not hold).
+    pub comp_facts: Arc<[u64]>,
+    /// fluent id -> display string `(NAME ARGS)` (for metric/cost-fluent lookup).
     pub fluent_names: Arc<[String]>,
     /// DEFINED-STATIC fluents the 0.21 fluent compaction dropped from
     /// `fv0`/`fdef0` (display -> init value), retained task-side for
@@ -262,9 +312,9 @@ impl PackedTask {
                 .all(|np| eval_numpre(np, &s.fv, &s.fdef).unwrap_or(false))
     }
 
-    /// Every conditional effect op `oi` runs: its own `cond` row first, then
-    /// — for monitored ops — the shared monitor block. 0.7 tail order held,
-    /// so achiever/bucket/apply orders stay identical.
+    /// All conditional effects op `oi` applies: its own `cond` row, then —
+    /// for monitored ops — the shared monitor block (the 0.7 suffix order,
+    /// preserved so achiever/bucket/apply orders stay identical).
     #[inline]
     pub fn cond_effs(&self, oi: usize) -> impl Iterator<Item = &CondEff> + Clone {
         let shared: &[CondEff] = if self.monitored[oi] {
@@ -275,7 +325,7 @@ impl PackedTask {
         self.cond.slice(oi).iter().chain(shared.iter())
     }
 
-    /// Body count: conditional effects op `oi` runs (own + shared).
+    /// Number of conditional effects op `oi` applies (own + shared).
     #[inline]
     pub fn n_cond_effs(&self, oi: usize) -> usize {
         self.cond.slice(oi).len()
@@ -304,11 +354,10 @@ impl PackedTask {
                 .all(|np| eval_numpre(np, &s.fv, &s.fdef).unwrap_or(false))
     }
 
-    /// Run op `oi` against `s`, hand back the successor state. No safety
-    /// check — assumes applicable, you called `op_applicable` already.
-    /// Every effect, unconditional and any tripwire that snapped, reads off
-    /// the SAME source-state snapshot and lands at once: dels first, adds
-    /// after (add wins on conflict); numeric deltas summed from source.
+    /// Apply op `oi` to `s`, returning the successor (assumes applicable).
+    /// All effects — unconditional and any firing conditional effects — are
+    /// evaluated against the SOURCE state and applied simultaneously (dels then
+    /// adds so add wins on conflict; numeric deltas summed from the source).
     pub fn apply(&self, oi: usize, s: &State) -> State {
         let mut ns = s.clone();
         // The common op has no conditional and no numeric effects: dels then
@@ -374,6 +423,30 @@ impl PackedTask {
             }
         }
 
+        // Add wins, for the complements too. A complementary `(NOT (p))`
+        // fact sits in a del list exactly where its `p` sits in the add list
+        // beside it, so every such del that fired names a `p` that is now
+        // true -- and a delete of `p` from ANOTHER scope of this op (the
+        // unconditional effect against a firing conditional one, or two
+        // conditional ones) has just set that complement in the add pass
+        // above. Clear it again: one state never holds `p` and `(NOT (p))`.
+        // The same-scope case never reaches here (the grounder drops the
+        // complement's add), which is why the fast path needs no such pass.
+        for &f in self.del.slice(oi) {
+            if bitset::test(&self.comp_facts, f as usize) {
+                bitset::clear(&mut ns.bits, f as usize);
+            }
+        }
+        for (ce, &fire) in conds.iter().zip(&firing) {
+            if fire {
+                for &f in &ce.del {
+                    if bitset::test(&self.comp_facts, f as usize) {
+                        bitset::clear(&mut ns.bits, f as usize);
+                    }
+                }
+            }
+        }
+
         for (t, aop, v) in deltas {
             match aop {
                 AssignOp::Assign => {
@@ -389,7 +462,7 @@ impl PackedTask {
         ns
     }
 
-    /// Trace a fluent id from a display string, e.g. `(TOTAL-COST)`.
+    /// Look up a fluent id by display string, e.g. `(TOTAL-COST)`.
     pub fn fluent_id(&self, disp: &str) -> Option<usize> {
         self.fluent_names.iter().position(|s| s == disp)
     }
@@ -423,17 +496,31 @@ impl PackedTask {
         self.goal_met_with(s, &self.goal_pos, &self.goal_num)
     }
 
-    /// The visited-set fingerprint: facts, plus only the fluent values that
-    /// matter. A fluent goes dark iff it never surfaces in a
-    /// precondition/goal AND, transitively, never feeds the RHS of an
-    /// effect writing a live fluent — a pure write-only accumulator
-    /// (walkedTime/drivenTime/fuelUsed, ticking away unread). Such a fluent
-    /// can't move applicability or the goal, ever — two states differing
-    /// only there are the same mark and must collapse to one; skip that and
-    /// an unbounded counter spins out infinite "distinct" states, the
-    /// search never closes on an unsolvable board. `relevant_fluent` is the
-    /// transitive closure built in ground.rs — that's what keeps this
-    /// sound.
+    /// Every op that adds fact `f`, ascending by op id, each once: the op's
+    /// own adds from `add_by_fact` merged with -- when the shared monitor
+    /// block adds `f` -- every monitored op (0.29 Lane 4). On a task without
+    /// a monitor block this IS `add_by_fact`'s row, in its order.
+    pub fn achievers(&self, f: usize) -> Achievers<'_> {
+        let shared: &[u32] = if self.shared_add.get(f).copied().unwrap_or(false) {
+            &self.monitored_ops
+        } else {
+            &[]
+        };
+        Achievers {
+            own: self.add_by_fact.slice(f),
+            shared,
+        }
+    }
+
+    /// Visited-set key: facts + only the RELEVANT fluent values. A fluent is
+    /// irrelevant iff it appears in no precondition/goal AND (transitively) in no
+    /// RHS of any effect that writes a relevant fluent — i.e. a purely write-only
+    /// accumulator (walkedTime/drivenTime/fuelUsed). Such a fluent cannot change
+    /// applicability or goal satisfaction now or later, so two states differing
+    /// only in it are behaviourally identical and must dedup; otherwise an
+    /// unbounded accumulator yields infinitely many "distinct" states and the
+    /// search never terminates on unsolvable problems. `relevant_fluent` is built
+    /// as the transitive closure in ground.rs, which makes this sound.
     pub fn state_key(&self, s: &State) -> StateKey {
         // Compact: only the RELEVANT fluents (usually few) go in the key, in a
         // fixed order. Irrelevant/undefined ones never distinguish states, so
@@ -457,11 +544,10 @@ impl PackedTask {
         }
     }
 
-    /// Visited-key variant for the branch-and-bound bounded search: the
-    /// compact key with the cost fluent's value tacked on, so two states
-    /// with matching facts but different cost stay distinct (the cost
-    /// fluent is read by no precond/goal, so `rel_fluents` never sees it).
-    /// One code path serves both init and successors.
+    /// Visited key for the branch-and-bound bounded search: the compact key plus
+    /// the cost fluent's value appended, so equal-fact/different-cost states stay
+    /// distinct (the cost fluent is read by no precond/goal, so it isn't in
+    /// `rel_fluents`). One code path for both init and successors.
     pub fn state_key_with_cost(&self, s: &State, cost_fluent: Option<usize>) -> StateKey {
         let mut k = self.state_key(s);
         if let Some(cf) = cost_fluent {
@@ -497,6 +583,45 @@ impl PackedTask {
         h.finish()
     }
 
+    /// A 128-bit key of the same content, for a frontier that holds KEYS and
+    /// not states (0.30 Lane 5, the lazy LAMA and novelty driver). The
+    /// 64-bit [`Self::state_key_hash`] is a ROUTER -- `state_key_eq` decides
+    /// -- and FxHash's rotate-xor-multiply has no avalanche: on
+    /// rovers-metric-time i28 it collided 3 times among ~865k keys on the
+    /// closed side alone (a rate ~10^5 above a random 64-bit hash), and the
+    /// lazy LAMA, trusting it, dropped distinct successors and lost the cell.
+    /// Two independently seeded passes, each finished with murmur3's fmix64,
+    /// make a collision a 2^-128 event; 8 bytes more per open entry.
+    pub fn state_key_hash128(&self, s: &State, cost_fluent: Option<usize>) -> u128 {
+        use std::hash::Hasher;
+        #[inline]
+        fn fmix64(mut x: u64) -> u64 {
+            x ^= x >> 33;
+            x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+            x ^= x >> 33;
+            x = x.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+            x ^= x >> 33;
+            x
+        }
+        let mut a = crate::hash::FxHasher::default();
+        let mut b = crate::hash::FxHasher::default();
+        b.write_u64(0x9e37_79b9_7f4a_7c15);
+        for &w in &s.bits {
+            a.write_u64(w);
+            b.write_u64(w.rotate_left(17) ^ 0xa076_1d64_78bd_642f);
+        }
+        for &i in self.rel_fluents.iter() {
+            let q = Self::quantized(s, i as usize);
+            a.write_i64(q);
+            b.write_i64(q.wrapping_mul(0x2545_f491_4f6c_dd1d));
+        }
+        if let Some(cf) = cost_fluent {
+            let q = Self::quantized(s, cf);
+            a.write_i64(q);
+            b.write_i64(q.wrapping_mul(0x2545_f491_4f6c_dd1d));
+        }
+        ((fmix64(a.finish()) as u128) << 64) | fmix64(b.finish() ^ 0xd1b5_4a32_d192_ed03) as u128
+    }
     /// Exact equality of the [`Self::state_key_with_cost`] content between
     /// two states — the collision check behind [`Self::state_key_hash`].
     pub fn state_key_eq(&self, a: &State, b: &State, cost_fluent: Option<usize>) -> bool {
@@ -528,7 +653,7 @@ impl PackedTask {
     }
 }
 
-/// A snapshot of the world mid-run: fact bitset + dense fluent values.
+/// A search state: fact bitset + dense fluent values.
 #[derive(Clone)]
 pub struct State {
     pub bits: Vec<u64>,

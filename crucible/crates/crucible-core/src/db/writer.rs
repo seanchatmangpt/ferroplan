@@ -47,7 +47,7 @@ enum Cmd {
     Run(Box<RunRecord>, Sender<Result<i64, DbError>>),
     Sample(Box<SampleRec>),
     Event(Box<EventRec>),
-    Canary(f64, String, f64, bool),
+    Canary(f64, String, f64, bool, u32, Option<f64>),
     ThrottleOpen(ThrottleWindowRec, Sender<Result<i64, DbError>>),
     ThrottleClose {
         id: i64,
@@ -98,8 +98,24 @@ impl WriterHandle {
     }
 
     /// Record one canary run. Fire-and-forget, like a sample.
-    pub fn canary(&self, at: f64, label: String, secs: f64, solo: bool) {
-        let _ = self.tx.send(Cmd::Canary(at, label, secs, solo));
+    ///
+    /// `width` is how many of our own planners were attached at the reading
+    /// (0 for a calibration run): the line the factor is read against is per
+    /// width (v10).
+    /// `foreign_pcpu` is the named-competitor load the reading was taken
+    /// beside (0.30 Phase 0.3), `None` when nothing sampled the box first.
+    pub fn canary(
+        &self,
+        at: f64,
+        label: String,
+        secs: f64,
+        solo: bool,
+        width: u32,
+        foreign_pcpu: Option<f64>,
+    ) {
+        let _ = self
+            .tx
+            .send(Cmd::Canary(at, label, secs, solo, width, foreign_pcpu));
     }
 
     /// Append one log line. Fire-and-forget, same reasoning.
@@ -392,12 +408,13 @@ fn immediate(conn: &Connection, ids: &mut Ids, cmd: Cmd) -> bool {
         Cmd::Flush(reply) => {
             let _ = reply.send(Ok(()));
         }
-        Cmd::Canary(at, label, secs, solo) => {
+        Cmd::Canary(at, label, secs, solo, width, foreign_pcpu) => {
             // Fire-and-forget telemetry: a lost canary row costs a reading,
             // never a verdict already made.
             let _ = conn.execute(
-                "INSERT INTO canary (at, label, secs, solo) VALUES (?1, ?2, ?3, ?4)",
-                params![at, label, secs, solo as i64],
+                "INSERT INTO canary (at, label, secs, solo, width, foreign_pcpu)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![at, label, secs, solo as i64, width as i64, foreign_pcpu],
             );
         }
         Cmd::Stop => return true,
@@ -676,7 +693,8 @@ fn insert_run(conn: &Connection, ids: &mut Ids, rec: &RunRecord) -> Result<i64, 
                 present_ipc,present_budget,present_stamps,present_makespan,present_resumed_clean,
                 extra_json,
                 started_at,finished_at,wall_ms,cpu_ms,suspended_ms,peak_rss,mem_instrument,
-                exit_code,term_signal,pid,pgid,cpu_instrument,banked,verdict,neighbours,demoted)
+                exit_code,term_signal,pid,pgid,cpu_instrument,banked,verdict,neighbours,demoted,
+                max_rss)
              VALUES
                (?1,?2,?3,?4,?5,?6,
                 ?7,?8,?9,?10,?11,?12,?13,?14,
@@ -684,7 +702,8 @@ fn insert_run(conn: &Connection, ids: &mut Ids, rec: &RunRecord) -> Result<i64, 
                 ?24,?25,?26,?27,?28,
                 ?29,
                 ?30,?31,?32,?33,?34,?35,?36,
-                ?37,?38,?39,?40,?41,?42,?43,?44,?45)
+                ?37,?38,?39,?40,?41,?42,?43,?44,?45,
+                ?46)
              ON CONFLICT(board_id,instance_id,engine_id,attempt) DO UPDATE SET
                 state=excluded.state, timing_quality=excluded.timing_quality,
                 solved=excluded.solved, time_secs=excluded.time_secs,
@@ -710,7 +729,8 @@ fn insert_run(conn: &Connection, ids: &mut Ids, rec: &RunRecord) -> Result<i64, 
                 pid=excluded.pid, pgid=excluded.pgid,
                 cpu_instrument=excluded.cpu_instrument,
                 banked=excluded.banked, verdict=excluded.verdict,
-                neighbours=excluded.neighbours, demoted=excluded.demoted
+                neighbours=excluded.neighbours, demoted=excluded.demoted,
+                max_rss=excluded.max_rss
              RETURNING id",
         )?
         .query_row(
@@ -760,6 +780,7 @@ fn insert_run(conn: &Connection, ids: &mut Ids, rec: &RunRecord) -> Result<i64, 
                 rec.verdict,
                 m.neighbours.map(|v| v as i64),
                 m.demoted.map(|v| v as i64),
+                m.max_rss.map(|v| v as i64),
             ],
             |row| row.get(0),
         )?;

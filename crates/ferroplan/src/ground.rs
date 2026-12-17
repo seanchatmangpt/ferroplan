@@ -1,11 +1,11 @@
-//! Compiling raw intel into the data-oriented `PackedTask`.
+//! Grounding into the data-oriented `PackedTask`.
 //!
-//! Phase B — the costly cartesian binding sweep, DNF collapse, effect
-//! instantiation — runs parallel across actions on scoped threads, each one
-//! writing string-form `RawOp`s in its own lane, no shared state touched.
-//! Phase C — interning, negative-precondition compilation, defined-fluent
-//! and illegal pruning, relaxed reachability, goal simplification, CSR
-//! packing — is one fast sequential pass to close the file.
+//! Phase B (the expensive cartesian binding enumeration + DNF + effect
+//! instantiation) runs in parallel across actions via scoped threads, each
+//! producing string-form `RawOp`s without touching shared state. Phase C
+//! (interning, negative-precondition compilation, defined-fluent/illegal
+//! pruning, relaxed reachability, goal simplification, CSR packing) is a fast
+//! sequential merge.
 
 use std::collections::{HashMap, HashSet};
 
@@ -193,9 +193,9 @@ fn merge_conj(a: &Conjunct, b: &Conjunct) -> Conjunct {
     }
 }
 
-/// Splice two DNF lists together, AND fashion — cartesian product of conjuncts.
-/// Under an armed goal-DNF wall the product truncates the moment the wall
-/// expires — the caller reads the hit flag and reports budget, never a verdict.
+/// AND-combine two DNF lists (cartesian product of conjuncts). Under an
+/// armed goal-DNF wall the product truncates the moment the wall expires —
+/// the caller reads the hit flag and reports budget, never a verdict.
 fn and_merge(acc: &[Conjunct], cd: &[Conjunct]) -> Vec<Conjunct> {
     let est = acc.len().saturating_mul(cd.len());
     let width = acc
@@ -297,24 +297,23 @@ fn quant_expand(
     }
 }
 
-/// Static-resolution intel for DNF expansion: a fully-bound literal sitting
-/// on a STATIC predicate — one no action ever touches — resolves True or
-/// False against init mid-expansion, and any disjunction carrying a True
-/// disjunct collapses whole. This is what stops the 2^k conjunct blowout in
-/// `forall (imply (static ...) (dynamic ...))` preconditions — openstacks-ADL's
-/// make-product/ship-order was grounding instance-5 out to 45k redundant ops
-/// and instance-7 to 15 GB RSS before it died; collapsed, the DNF folds to a
-/// single conjunct. `None` — the `FF_NO_DNF_STATIC=1` escape hatch — puts the
-/// raw expansion back.
+/// Static-resolution context for DNF expansion: a fully-bound literal on a
+/// STATIC predicate (never added by any action) resolves to True/False
+/// against init DURING expansion, and a disjunction with a True disjunct
+/// collapses to True. This kills the 2^k conjunct explosion of
+/// `forall (imply (static ...) (dynamic ...))` preconditions —
+/// openstacks-ADL's make-product/ship-order ground instance-5 to 45k
+/// redundant ops and instance-7 to 15 GB RSS and death; collapsed, the DNF
+/// is a single conjunct. `None` (the `FF_NO_DNF_STATIC=1` hatch) restores
+/// the raw expansion.
 struct DnfStatics<'a> {
     init: &'a HashSet<(Sym, Vec<Sym>)>,
     add_preds: &'a HashSet<Sym>,
-    /// Predicates some action or monitor DELETES. Folding a literal away —
-    /// collapsing it to True — demands full inertia: never added, never
-    /// deleted, no exceptions. A delete-only predicate like the END
-    /// construction's TRAJ-PLANNING starts init-true and still has to keep
-    /// gating once its delete fires — so it can't be folded. Dropping a
-    /// conjunct to False is a lower bar: just "never added, can't ever go true."
+    /// Predicates some action/monitor DELETES. Folding a literal AWAY (to
+    /// True) needs full inertia — never added AND never deleted (a
+    /// delete-only predicate like the END construction's TRAJ-PLANNING is
+    /// init-true yet must keep gating after its delete fires). Dropping a
+    /// conjunct (to False) only needs "can never become true" (never added).
     del_preds: &'a HashSet<Sym>,
 }
 
@@ -432,8 +431,8 @@ fn to_dnf(
 }
 
 /// String-form ground effect.
-/// A grounded conditional effect, still string form: fires add/del/num only
-/// when its condition reads true in the source state — otherwise stays dark.
+/// A grounded conditional effect (string form): apply add/del/num iff the
+/// condition holds in the source state.
 #[derive(Clone)]
 struct RCondEff {
     cond_pos: Vec<(Sym, Vec<Sym>)>,
@@ -455,10 +454,10 @@ fn ctx_empty(c: &Conjunct) -> bool {
     c.pos.is_empty() && c.neg.is_empty() && c.num.is_empty()
 }
 
-/// Walk an effect tree to ground, carrying the accumulated when-condition
-/// `ctx` at every step. `forall` fans out over objects; `when` expands its
-/// condition to DNF, each disjunct spinning off its own conditional effect;
-/// a leaf under a live condition becomes conditional, otherwise it fires clean.
+/// Ground an effect tree, carrying the accumulated when-condition `ctx`.
+/// `forall` expands over objects; `when` DNF-expands its condition (each disjunct
+/// becomes a separate conditional effect); leaves under a non-empty condition
+/// become conditional effects, else unconditional.
 fn ground_effect(
     e: &Effect,
     b: &HashMap<Sym, Sym>,
@@ -560,9 +559,8 @@ fn static_top_atoms(f: &Formula, add_preds: &HashSet<Sym>) -> Vec<(Sym, Vec<Term
     out
 }
 
-/// Top-level positive conjunct atoms whose predicate shows up in `preds` —
-/// the stratum-2 gating literals for the stratified grounding pass (see
-/// `ground_v`).
+/// Top-level positive conjunct atoms whose predicate IS in `preds` — the
+/// stratum-2 gating literals of the stratified grounding (see `ground_v`).
 fn gating_top_atoms(f: &Formula, preds: &HashSet<Sym>) -> Vec<(Sym, Vec<Term>)> {
     let mut out = Vec::new();
     fn rec(f: &Formula, preds: &HashSet<Sym>, out: &mut Vec<(Sym, Vec<Term>)>) {
@@ -578,16 +576,244 @@ fn gating_top_atoms(f: &Formula, preds: &HashSet<Sym>) -> Vec<(Sym, Vec<Term>)> 
     out
 }
 
-/// A grounded operator in string form — produced parallel, interned after.
+/// A ground atom in string form: predicate and arguments.
+type Atom = (Sym, Vec<Sym>);
+type RawNumPre = (CompOp, Expr, Expr);
+type RawNumEff = (AssignOp, Sym, Vec<Sym>, Expr);
+
+/// One enumeration's atom table (0.32 Lane G): every atom its candidate ops
+/// name, held ONCE, the ops carrying `u32` indexes into it. Local to one
+/// `ground_action` call, so Phase B stays share-nothing; Phase C still
+/// interns facts by walking the ops in order, so fact ids are untouched.
+#[derive(Default)]
+struct AtomIntern {
+    ids: FxHashMap<Atom, u32>,
+}
+impl AtomIntern {
+    fn id(&mut self, a: Atom) -> u32 {
+        let n = self.ids.len() as u32;
+        *self.ids.entry(a).or_insert(n)
+    }
+    fn finish(self) -> Vec<Atom> {
+        let mut v: Vec<Atom> = vec![Default::default(); self.ids.len()];
+        for (a, i) in self.ids {
+            v[i as usize] = a;
+        }
+        v
+    }
+}
+
+/// One conditional-effect row of a [`RawOp`]: its literals are
+/// `lits[lo..]`, laid out `cond_pos | cond_neg | add | del`.
+#[derive(Clone, Copy)]
+struct CondRow {
+    lo: u32,
+    n_pos: u32,
+    n_neg: u32,
+    n_add: u32,
+    n_del: u32,
+    /// Index into [`CondRows::nums`], `u32::MAX` for the (usual) row with
+    /// no numeric condition or effect.
+    num: u32,
+}
+
+/// A [`RawOp`]'s conditional effects, packed: one literal stream and one
+/// 24-byte row each, where the string form held six vectors of string
+/// atoms a row (caldera 3: 10.2M rows, a third of 8.4 GB).
+#[derive(Clone, Default)]
+struct CondRows {
+    lits: Vec<u32>,
+    rows: Vec<CondRow>,
+    nums: Vec<(Vec<RawNumPre>, Vec<RawNumEff>)>,
+}
+
+/// One row of a [`CondRows`], borrowed.
+struct CondView<'a> {
+    cond_pos: &'a [u32],
+    cond_neg: &'a [u32],
+    add: &'a [u32],
+    del: &'a [u32],
+    cond_num: &'a [RawNumPre],
+    num: &'a [RawNumEff],
+}
+
+impl CondRows {
+    fn push(&mut self, rc: RCondEff, tab: &mut AtomIntern) {
+        let row = CondRow {
+            lo: self.lits.len() as u32,
+            n_pos: rc.cond_pos.len() as u32,
+            n_neg: rc.cond_neg.len() as u32,
+            n_add: rc.add.len() as u32,
+            n_del: rc.del.len() as u32,
+            num: if rc.cond_num.is_empty() && rc.num.is_empty() {
+                u32::MAX
+            } else {
+                self.nums.push((rc.cond_num, rc.num));
+                (self.nums.len() - 1) as u32
+            },
+        };
+        self.lits.extend(
+            rc.cond_pos
+                .into_iter()
+                .chain(rc.cond_neg)
+                .chain(rc.add)
+                .chain(rc.del)
+                .map(|a| tab.id(a)),
+        );
+        self.rows.push(row);
+    }
+    fn len(&self) -> usize {
+        self.rows.len()
+    }
+    fn row(&self, i: usize) -> CondView<'_> {
+        let r = self.rows[i];
+        let (a, b, c, d) = (
+            r.lo as usize,
+            (r.lo + r.n_pos) as usize,
+            (r.lo + r.n_pos + r.n_neg) as usize,
+            (r.lo + r.n_pos + r.n_neg + r.n_add) as usize,
+        );
+        let (cond_num, num): (&[RawNumPre], &[RawNumEff]) = match self.nums.get(r.num as usize) {
+            Some((cn, n)) => (cn.as_slice(), n.as_slice()),
+            None => (&[], &[]),
+        };
+        CondView {
+            cond_pos: &self.lits[a..b],
+            cond_neg: &self.lits[b..c],
+            add: &self.lits[c..d],
+            del: &self.lits[d..d + r.n_del as usize],
+            cond_num,
+            num,
+        }
+    }
+    /// Every row's adds, in row order.
+    fn adds(&self) -> impl Iterator<Item = u32> + '_ {
+        self.rows.iter().flat_map(|r| {
+            let lo = (r.lo + r.n_pos + r.n_neg) as usize;
+            self.lits[lo..lo + r.n_add as usize].iter().copied()
+        })
+    }
+}
+
+/// A candidate ground operator as Phase B hands it to Phase C (produced in
+/// parallel, interned later). PACKED since 0.32 Lane G: its atoms are `u32`
+/// indexes into its enumeration's atom table (`tab` names which), laid out
+/// `pos | neg | add | del` in one vector. The string form it replaces held
+/// every atom as its own `(String, Vec<String>)` -- 112 allocations an op on
+/// caldera, 8.4 GB for the 2.1M candidates of instance 3, of which 8,497
+/// are reachable.
 struct RawOp {
     display: String,
-    pos: Vec<(Sym, Vec<Sym>)>,
-    neg: Vec<(Sym, Vec<Sym>)>,
-    num_pre: Vec<(CompOp, Expr, Expr)>,
-    eff: REff,
+    lits: Vec<u32>,
+    n_pos: u32,
+    n_neg: u32,
+    n_add: u32,
+    num_pre: Vec<RawNumPre>,
+    num: Vec<RawNumEff>,
+    cond: CondRows,
     multi: bool,
-    /// This op is wired into the domain's shared monitor block (0.8 Phase 2).
+    /// This op applies the domain's shared monitor block (0.8 Phase 2).
     monitored: bool,
+    /// Which atom table `lits` and `cond.lits` index (set when the chunk is
+    /// collected; see `ground_v`'s `tabs`).
+    tab: u32,
+}
+
+impl RawOp {
+    fn pos(&self) -> &[u32] {
+        &self.lits[..self.n_pos as usize]
+    }
+    fn neg(&self) -> &[u32] {
+        &self.lits[self.n_pos as usize..(self.n_pos + self.n_neg) as usize]
+    }
+    fn add(&self) -> &[u32] {
+        let lo = (self.n_pos + self.n_neg) as usize;
+        &self.lits[lo..lo + self.n_add as usize]
+    }
+    fn del(&self) -> &[u32] {
+        &self.lits[(self.n_pos + self.n_neg + self.n_add) as usize..]
+    }
+}
+
+/// A join literal: predicate and argument terms.
+type JoinLit = (Sym, Vec<Term>);
+/// Per parameter of one action: object -> its indexes in the parameter's
+/// restricted domain.
+type DomPos = Vec<FxHashMap<Sym, Vec<u32>>>;
+
+/// Put one action's ops -- one fixpoint round's, from several literal passes
+/// -- in the order ONE enumeration emits them: row-major over the
+/// parameters' restricted domains. `pos[p]` maps an object to its indexes in
+/// parameter `p`'s domain.
+///
+/// Indexes, plural: a domain may list an object twice (pathways'
+/// per-instance domains declare a constant the problem declares again), and
+/// the enumeration then emits that binding once per copy, each at its own
+/// place in the order. An op's binding is read off its display, which
+/// cannot say which copy it was; but all of a binding's ops come from one
+/// pass, in order, so the `t`-th of them is copy `t / c` (`c` ops a copy:
+/// the binding's DNF conjuncts), and the copies run in row-major order
+/// over the index lists. Stable, so a copy's conjuncts stay in DNF order.
+fn in_binding_order(ops: Vec<RawOp>, n_params: usize, pos: &DomPos) -> Vec<RawOp> {
+    let order: Vec<usize> = {
+        let args: Vec<Vec<&str>> = ops
+            .iter()
+            .map(|op| {
+                let words: Vec<&str> = op.display.split_whitespace().collect();
+                words[words.len().saturating_sub(n_params)..].to_vec()
+            })
+            .collect();
+        let mut total: FxHashMap<&[&str], u32> = FxHashMap::default();
+        for a in &args {
+            *total.entry(a.as_slice()).or_default() += 1;
+        }
+        let mut seen: FxHashMap<&[&str], u32> = FxHashMap::default();
+        let keys: Vec<Vec<u32>> = args
+            .iter()
+            .map(|a| {
+                let t = {
+                    let e = seen.entry(a.as_slice()).or_default();
+                    *e += 1;
+                    *e - 1
+                };
+                let lists: Vec<&[u32]> = a
+                    .iter()
+                    .zip(pos)
+                    .map(|(w, m)| m.get(*w).map(Vec::as_slice).unwrap_or(&[]))
+                    .collect();
+                let copies: u32 = lists.iter().map(|l| l.len().max(1) as u32).product();
+                let per_copy = (total[a.as_slice()] / copies).max(1);
+                let mut copy = t / per_copy;
+                let mut key = vec![u32::MAX; lists.len()];
+                for p in (0..lists.len()).rev() {
+                    let l = lists[p];
+                    if !l.is_empty() {
+                        key[p] = l[copy as usize % l.len()];
+                        copy /= l.len() as u32;
+                    }
+                }
+                key
+            })
+            .collect();
+        let mut order: Vec<usize> = (0..ops.len()).collect();
+        order.sort_by(|&x, &y| keys[x].cmp(&keys[y]));
+        order
+    };
+    let mut slots: Vec<Option<RawOp>> = ops.into_iter().map(Some).collect();
+    order
+        .into_iter()
+        .map(|i| slots[i].take().expect("a permutation"))
+        .collect()
+}
+
+/// What one `ground_action` call returns: its candidate ops and the atom
+/// table they index.
+#[derive(Default)]
+struct RawChunk {
+    ops: Vec<RawOp>,
+    atoms: Vec<Atom>,
+    /// The enumeration passed its binding cap and stopped: no ops.
+    capped: bool,
 }
 
 /// The armed wall, shared across Phase B's parallel workers (0.22
@@ -698,6 +924,13 @@ impl GroundWall {
 struct WallTick<'a> {
     wall: Option<&'a GroundWall>,
     n: u32,
+    /// Bindings this enumeration may still hand out (`u64::MAX`: no cap).
+    /// The overflow route's meter (0.32 Lane G): an enumeration that would
+    /// pass it stops and says so in `capped`, the way a tripped wall stops
+    /// one -- its partial output is discarded whole, so where it stopped
+    /// never shapes a task.
+    cap: u64,
+    capped: bool,
 }
 
 impl WallTick<'_> {
@@ -709,6 +942,17 @@ impl WallTick<'_> {
     // next to one binding's DNF work and bounds the overrun by 256 of them.
     // Deterministic either way: a trip discards the partial output whole.
     const STRIDE: u32 = 256;
+
+    /// One more binding: `true` when the cap is spent (and stays spent).
+    #[inline]
+    fn over_cap(&mut self) -> bool {
+        if self.cap == 0 {
+            self.capped = true;
+            return true;
+        }
+        self.cap -= 1;
+        false
+    }
 
     #[inline]
     fn tripped(&mut self) -> bool {
@@ -735,6 +979,15 @@ impl WallTick<'_> {
             return true;
         }
         false
+    }
+
+    /// [`Self::tripped`] without the stride: one clock (and memory) read NOW.
+    /// For the places that are not a binding -- a sort over everything the
+    /// enumeration collected -- where the next counted binding may be
+    /// minutes away.
+    fn tripped_now(&mut self) -> bool {
+        self.n = Self::STRIDE - 1;
+        self.tripped()
     }
 }
 
@@ -915,9 +1168,10 @@ fn mcv_order(
 /// parameter occupies (excluded from the key; a repeated parameter must
 /// read the same value at every such position to produce a candidate).
 struct LevelIndex {
-    lit: usize,
-    self_pos: Vec<bool>,
-    map: FxHashMap<Vec<Sym>, Vec<u32>>,
+    /// The literal's terms at the positions the level's own parameter does
+    /// not occupy: the key, read off the binding so far.
+    key_slots: Vec<FlatSlot>,
+    map: FxHashMap<Vec<u32>, Vec<u32>>,
 }
 
 /// Build the per-level candidate indexes for the MCV recursion. Levels
@@ -925,13 +1179,15 @@ struct LevelIndex {
 /// grouped scan of the atom set (fixpoint-mode reached sets are large)
 /// plus per-level index fills over each chosen predicate's own atoms —
 /// paid only where `mcv` armed (typed product above the threshold, where
-/// the enumeration itself dwarfs it).
+/// the enumeration itself dwarfs it). Keys are object ids in `objs` (0.32
+/// Lane G: the enumeration no longer builds a string to ask a question).
 fn build_level_index(
     params: &[(Sym, Sym)],
     domains: &[Vec<Sym>],
     order: &[usize],
     lits_at: &[Vec<&(Sym, Vec<Term>)>],
     init_atom_set: &HashSet<(Sym, Vec<Sym>)>,
+    objs: &mut FlatObjs,
 ) -> Vec<Option<LevelIndex>> {
     let param_pos = |v: &Sym| params.iter().position(|(pv, _)| pv == v);
     // One scan of the atom set, grouped by the predicates the indexed
@@ -957,7 +1213,7 @@ fn build_level_index(
             // here (they all contain p by the lits_at construction; ties
             // are rare and the remaining literals still filter per
             // candidate below).
-            let (li, lit) = lits_at[j].iter().enumerate().next()?;
+            let lit = lits_at[j].first()?;
             let self_pos: Vec<bool> = lit
                 .1
                 .iter()
@@ -971,7 +1227,7 @@ fn build_level_index(
                 .enumerate()
                 .map(|(di, o)| (o, di as u32))
                 .collect();
-            let mut map: FxHashMap<Vec<Sym>, Vec<u32>> = FxHashMap::default();
+            let mut map: FxHashMap<Vec<u32>, Vec<u32>> = FxHashMap::default();
             for &args in by_pred.get(&lit.0).map(Vec::as_slice).unwrap_or(&[]) {
                 if args.len() != lit.1.len() {
                     continue;
@@ -1000,12 +1256,12 @@ fn build_level_index(
                 let Some(&di) = val_di.get(cand) else {
                     continue;
                 };
-                let key: Vec<Sym> = lit
+                let key: Vec<u32> = lit
                     .1
                     .iter()
                     .enumerate()
                     .filter(|(ti, _)| !self_pos[*ti])
-                    .map(|(ti, _)| args[ti].clone())
+                    .map(|(ti, _)| objs.id(&args[ti]))
                     .collect();
                 let bucket = map.entry(key).or_default();
                 if !bucket.contains(&di) {
@@ -1018,28 +1274,102 @@ fn build_level_index(
             for v in map.values_mut() {
                 v.sort_unstable();
             }
-            Some(LevelIndex {
-                lit: li,
-                self_pos,
-                map,
-            })
+            let key_slots: Vec<FlatSlot> = lit
+                .1
+                .iter()
+                .enumerate()
+                .filter(|(ti, _)| !self_pos[*ti])
+                .map(|(_, t)| match t {
+                    Term::Var(v) => {
+                        FlatSlot::Param(param_pos(v).expect("enum_lits vars are params"))
+                    }
+                    Term::Const(c) => FlatSlot::Const(objs.id(c)),
+                })
+                .collect();
+            Some(LevelIndex { key_slots, map })
         })
         .collect()
 }
 
-/// Walk parameter bindings row-major, declaration order, pruning a whole
-/// subtree the instant a STATIC precondition literal has every variable
-/// bound and fails against init. This is the join-style grounding that
-/// makes grid-coordinate domains survivable: tidybot11's 9-parameter actions
-/// over `sum-x/sum-y/leftof` statics enumerate ~10^8 raw bindings under the
-/// plain cartesian sweep (91 s to ground p01) — only a few thousand actually
-/// survive. Checking each static at the FIRST level it's fully bound means
-/// only the survivors' prefixes ever get visited (p01: 0.2 s). The ORDER
-/// survivors get visited in matches the plain product exactly — pruning
-/// only skips what the post-filter would've thrown out anyway — so the
-/// emitted op sequence, and every downstream tie-break riding on it, comes
-/// out byte-identical.
-///
+/// The binding as the string leaf wants it -- variable -> object -- built
+/// only when a leaf asks (0.32 Lane G). The enumeration hands out domain
+/// indexes; the map used to be kept current at every node of the recursion,
+/// two string copies and a hash a node, for leaves that mostly never read
+/// it.
+struct LazyBinding {
+    map: HashMap<Sym, Sym>,
+    valid: bool,
+}
+
+impl LazyBinding {
+    fn get(
+        &mut self,
+        params: &[(Sym, Sym)],
+        domains: &[Vec<Sym>],
+        idx: &[u32],
+    ) -> &HashMap<Sym, Sym> {
+        if !self.valid {
+            for (p, (v, _)) in params.iter().enumerate() {
+                let o = &domains[p][idx[p] as usize];
+                match self.map.get_mut(v) {
+                    Some(s) => s.clone_from(o),
+                    None => {
+                        self.map.insert(v.clone(), o.clone());
+                    }
+                }
+            }
+            self.valid = true;
+        }
+        &self.map
+    }
+}
+
+/// A join literal as the enumeration asks it: is this atom in the set? The
+/// answer is remembered per integer key (to a bound: past it the question
+/// is asked of the set each time, as it always was), and the string atom is
+/// built only for a key not seen before.
+struct LitCheck<'a> {
+    lit: &'a JoinLit,
+    slots: Vec<FlatSlot>,
+    memo: FxHashMap<FlatKey, bool>,
+}
+
+/// Remembered answers a literal: a million keys is some 40 MB.
+const LIT_MEMO_CAP: usize = 1 << 20;
+
+impl LitCheck<'_> {
+    fn holds(&mut self, cur: &[u32], names: &[Sym], set: &HashSet<Atom>) -> bool {
+        let val = |sl: &FlatSlot| match sl {
+            FlatSlot::Param(p) => cur[*p],
+            FlatSlot::Const(c) => *c,
+        };
+        let ask = |slots: &[FlatSlot]| {
+            set.contains(&(
+                self.lit.0.clone(),
+                slots
+                    .iter()
+                    .map(|sl| names[val(sl) as usize].clone())
+                    .collect::<Vec<Sym>>(),
+            ))
+        };
+        if self.slots.len() > FLAT_KEY {
+            return ask(&self.slots);
+        }
+        let mut key = [u32::MAX; FLAT_KEY];
+        for (i, sl) in self.slots.iter().enumerate() {
+            key[i] = val(sl);
+        }
+        if let Some(&t) = self.memo.get(&key) {
+            return t;
+        }
+        let t = ask(&self.slots);
+        if self.memo.len() < LIT_MEMO_CAP {
+            self.memo.insert(key, t);
+        }
+        t
+    }
+}
+
 /// `tick`: the wall checkpoint handle — a tripped wall abandons the
 /// remaining subtree (the partial output is discarded wholesale by the
 /// caller, so the abort point never shapes a task).
@@ -1050,7 +1380,8 @@ fn for_each_binding(
     init_atom_set: &HashSet<(Sym, Vec<Sym>)>,
     tick: &mut WallTick,
     mcv: bool,
-    mut f: impl FnMut(&HashMap<Sym, Sym>),
+    // The binding as domain indexes, one a parameter, and the map on demand.
+    mut f: impl FnMut(&[u32], &mut LazyBinding),
 ) {
     if domains.iter().any(|d| d.is_empty()) {
         return;
@@ -1084,11 +1415,42 @@ fn for_each_binding(
             _ => {} // not decidable during enumeration; the caller's post-filter has it
         }
     }
-    // For each enumerable literal: the visit-order level where it becomes
-    // fully bound (identity order reproduces the historical `lits_at`).
-    let levels_for = |order: &[usize]| -> Vec<Vec<&(Sym, Vec<Term>)>> {
-        let mut lits_at: Vec<Vec<&(Sym, Vec<Term>)>> = vec![Vec::new(); params.len()];
-        for lit in &enum_lits {
+    // INTEGERS (0.32 Lane G). The recursion used to keep a variable ->
+    // object map current at every node and ask each literal by building
+    // its atom, strings and all; on a task that is mostly real ops that
+    // was the grounder's time (labyrinth 16 by the fixpoint rounds: 27 s,
+    // three quarters of it allocation, copying and hashing of strings).
+    // Now a node holds object ids, a literal is asked by integer key, and
+    // the map is built at a leaf that reads it. What is visited, and in
+    // what order, is unchanged.
+    let mut objs = FlatObjs::default();
+    let oid: Vec<Vec<u32>> = domains
+        .iter()
+        .map(|d| d.iter().map(|o| objs.id(o)).collect())
+        .collect();
+    let mut checks: Vec<LitCheck> = enum_lits
+        .iter()
+        .map(|lit| LitCheck {
+            lit,
+            slots: lit
+                .1
+                .iter()
+                .map(|t| match t {
+                    Term::Var(v) => {
+                        FlatSlot::Param(param_pos(v).expect("enum_lits vars are params"))
+                    }
+                    Term::Const(c) => FlatSlot::Const(objs.id(c)),
+                })
+                .collect(),
+            memo: FxHashMap::default(),
+        })
+        .collect();
+    // For each enumerable literal (its index in `checks`): the visit-order
+    // level where it becomes fully bound (identity order reproduces the
+    // historical `lits_at`).
+    let levels_for = |order: &[usize]| -> Vec<Vec<usize>> {
+        let mut lits_at: Vec<Vec<usize>> = vec![Vec::new(); params.len()];
+        for (ci, lit) in enum_lits.iter().enumerate() {
             let mut level = 0usize;
             for t in &lit.1 {
                 if let Term::Var(v) = t {
@@ -1097,10 +1459,16 @@ fn for_each_binding(
                     level = level.max(at);
                 }
             }
-            lits_at[level].push(*lit);
+            lits_at[level].push(ci);
         }
         lits_at
     };
+    let mut lazy = LazyBinding {
+        map: HashMap::new(),
+        valid: false,
+    };
+    let mut cur = vec![0u32; params.len()];
+    let mut idx = vec![0u32; params.len()];
 
     if mcv {
         if let Some(order) = mcv_order(params, domains, &enum_lits) {
@@ -1125,7 +1493,11 @@ fn for_each_binding(
             // byte-safe; tests/mcv_ground.rs carries the battery).
             // `FF_NO_JOIN_INDEX=1` restores the plain domain walk.
             let jindex = if std::env::var("FF_NO_JOIN_INDEX").is_err() {
-                build_level_index(params, domains, &order, &lits_at, init_atom_set)
+                let lit_refs: Vec<Vec<&(Sym, Vec<Term>)>> = lits_at
+                    .iter()
+                    .map(|l| l.iter().map(|&ci| enum_lits[ci]).collect())
+                    .collect();
+                build_level_index(params, domains, &order, &lit_refs, init_atom_set, &mut objs)
             } else {
                 Vec::new()
             };
@@ -1135,12 +1507,13 @@ fn for_each_binding(
             fn mrec(
                 j: usize,
                 order: &[usize],
-                params: &[(Sym, Sym)],
-                domains: &[Vec<Sym>],
-                lits_at: &[Vec<&(Sym, Vec<Term>)>],
+                oid: &[Vec<u32>],
+                lits_at: &[Vec<usize>],
+                checks: &mut [LitCheck],
                 jindex: &[Option<LevelIndex>],
+                names: &[Sym],
                 init: &HashSet<(Sym, Vec<Sym>)>,
-                binding: &mut HashMap<Sym, Sym>,
+                cur: &mut [u32],
                 idx: &mut [u32],
                 tick: &mut WallTick,
                 out: &mut Vec<Vec<u32>>,
@@ -1149,43 +1522,47 @@ fn for_each_binding(
                     return false;
                 }
                 if j == order.len() {
+                    if tick.over_cap() {
+                        return false;
+                    }
                     out.push(idx.to_vec());
                     return true;
                 }
                 let p = order[j];
-                let var = &params[p].0;
                 if let Some(li) = jindex.get(j).and_then(|x| x.as_ref()) {
                     // Candidate walk: only values the indexed literal
                     // admits under the current bound-position key. The
                     // full lits_at check still runs per candidate (other
                     // same-level literals must hold too).
-                    let lit = lits_at[j][li.lit];
-                    let mut key: Vec<Sym> = Vec::with_capacity(lit.1.len());
-                    for (ti, t) in lit.1.iter().enumerate() {
-                        if li.self_pos[ti] {
-                            continue;
-                        }
-                        key.push(match t {
-                            Term::Var(v) => binding[v].clone(),
-                            Term::Const(c) => c.clone(),
-                        });
-                    }
+                    let key: Vec<u32> = li
+                        .key_slots
+                        .iter()
+                        .map(|sl| match sl {
+                            FlatSlot::Param(q) => cur[*q],
+                            FlatSlot::Const(c) => *c,
+                        })
+                        .collect();
                     for &di in li.map.get(&key).map(Vec::as_slice).unwrap_or(&[]) {
-                        binding.insert(var.clone(), domains[p][di as usize].clone());
+                        cur[p] = oid[p][di as usize];
                         idx[p] = di;
-                        let ok = lits_at[j].iter().all(|lit| {
-                            init.contains(&(lit.0.clone(), subst_args(&lit.1, binding)))
-                        });
+                        let mut ok = true;
+                        for &ci in &lits_at[j] {
+                            if !checks[ci].holds(cur, names, init) {
+                                ok = false;
+                                break;
+                            }
+                        }
                         if ok
                             && !mrec(
                                 j + 1,
                                 order,
-                                params,
-                                domains,
+                                oid,
                                 lits_at,
+                                checks,
                                 jindex,
+                                names,
                                 init,
-                                binding,
+                                cur,
                                 idx,
                                 tick,
                                 out,
@@ -1194,25 +1571,29 @@ fn for_each_binding(
                             return false;
                         }
                     }
-                    binding.remove(var);
                     return true;
                 }
-                for (di, o) in domains[p].iter().enumerate() {
-                    binding.insert(var.clone(), o.clone());
+                for di in 0..oid[p].len() {
+                    cur[p] = oid[p][di];
                     idx[p] = di as u32;
-                    let ok = lits_at[j]
-                        .iter()
-                        .all(|lit| init.contains(&(lit.0.clone(), subst_args(&lit.1, binding))));
+                    let mut ok = true;
+                    for &ci in &lits_at[j] {
+                        if !checks[ci].holds(cur, names, init) {
+                            ok = false;
+                            break;
+                        }
+                    }
                     if ok
                         && !mrec(
                             j + 1,
                             order,
-                            params,
-                            domains,
+                            oid,
                             lits_at,
+                            checks,
                             jindex,
+                            names,
                             init,
-                            binding,
+                            cur,
                             idx,
                             tick,
                             out,
@@ -1221,37 +1602,38 @@ fn for_each_binding(
                         return false;
                     }
                 }
-                binding.remove(var);
                 true
             }
-            let mut binding: HashMap<Sym, Sym> = HashMap::new();
-            let mut idx = vec![0u32; params.len()];
             let mut survivors: Vec<Vec<u32>> = Vec::new();
             mrec(
                 0,
                 &order,
-                params,
-                domains,
+                &oid,
                 &lits_at,
+                &mut checks,
                 &jindex,
+                &objs.names,
                 init_atom_set,
-                &mut binding,
+                &mut cur,
                 &mut idx,
                 tick,
                 &mut survivors,
             );
+            if tick.capped {
+                return; // over the cap: the caller discards the output wholesale
+            }
             // SORT BACK to declaration row-major: emission — and with it the
             // RawOp stream and the fact-intern order — is byte-identical to
             // the plain product's.
-            survivors.sort_unstable();
+            if !sort_survivors(&mut survivors, tick) {
+                return; // wall: the caller discards the output wholesale
+            }
             for tup in &survivors {
                 if tick.tripped() {
                     return; // wall: the caller discards the output wholesale
                 }
-                for (p, &di) in tup.iter().enumerate() {
-                    binding.insert(params[p].0.clone(), domains[p][di as usize].clone());
-                }
-                f(&binding);
+                lazy.valid = false;
+                f(tup, &mut lazy);
             }
             return;
         }
@@ -1259,61 +1641,380 @@ fn for_each_binding(
 
     let identity: Vec<usize> = (0..params.len()).collect();
     let lits_at = levels_for(&identity);
-    let mut binding: HashMap<Sym, Sym> = HashMap::new();
     // Returns false iff the wall tripped — the whole recursion unwinds.
     #[allow(clippy::too_many_arguments)]
     fn rec(
         k: usize,
-        params: &[(Sym, Sym)],
-        domains: &[Vec<Sym>],
-        lits_at: &[Vec<&(Sym, Vec<Term>)>],
+        oid: &[Vec<u32>],
+        lits_at: &[Vec<usize>],
+        checks: &mut [LitCheck],
+        names: &[Sym],
         init: &HashSet<(Sym, Vec<Sym>)>,
-        binding: &mut HashMap<Sym, Sym>,
+        cur: &mut [u32],
+        idx: &mut [u32],
+        lazy: &mut LazyBinding,
         tick: &mut WallTick,
-        f: &mut impl FnMut(&HashMap<Sym, Sym>),
+        f: &mut impl FnMut(&[u32], &mut LazyBinding),
     ) -> bool {
         if tick.tripped() {
             return false;
         }
-        if k == params.len() {
-            f(binding);
+        if k == oid.len() {
+            if tick.over_cap() {
+                return false;
+            }
+            lazy.valid = false;
+            f(idx, lazy);
             return true;
         }
-        let var = &params[k].0;
-        for o in &domains[k] {
-            binding.insert(var.clone(), o.clone());
-            let ok = lits_at[k]
-                .iter()
-                .all(|lit| init.contains(&(lit.0.clone(), subst_args(&lit.1, binding))));
-            if ok && !rec(k + 1, params, domains, lits_at, init, binding, tick, f) {
+        for di in 0..oid[k].len() {
+            cur[k] = oid[k][di];
+            idx[k] = di as u32;
+            let mut ok = true;
+            for &ci in &lits_at[k] {
+                if !checks[ci].holds(cur, names, init) {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok
+                && !rec(
+                    k + 1,
+                    oid,
+                    lits_at,
+                    checks,
+                    names,
+                    init,
+                    cur,
+                    idx,
+                    lazy,
+                    tick,
+                    f,
+                )
+            {
                 return false;
             }
         }
-        binding.remove(var);
         true
     }
     rec(
         0,
-        params,
-        domains,
+        &oid,
         &lits_at,
+        &mut checks,
+        &objs.names,
         init_atom_set,
-        &mut binding,
+        &mut cur,
+        &mut idx,
+        &mut lazy,
         tick,
         &mut f,
     );
 }
 
-/// Phase B — parallel-safe: every ground RawOp for one action, run standalone.
+/// Sort the MCV enumeration's surviving index tuples, UNDER THE WALL (the
+/// 0.31 cut). This was one `sort_unstable()` with no clock in it, and it is
+/// the place the grounder stopped honouring its wall: folding i5 collects its
+/// survivors by 40 s of a 60 s wall, far past the box's memory, and the sort
+/// over a swapped `Vec<Vec<u32>>` then ran to 257 s before the next counted
+/// binding could look at the clock (the Phase 0.6 receipt's 220 s). Runs are
+/// sorted as before and merged bottom-up with a clock read every run and
+/// every 256 moves (a move of a swapped-out tuple is a page fault, not a
+/// nanosecond: at 2^14 moves a read, organic-synthesis i6 still ran 96 s
+/// over). The tuples are distinct bindings, so the order is the
+/// one `sort_unstable` gave -- emission stays byte-identical. `false` = the
+/// wall tripped; the tuples are gone and the caller discards its output.
+fn sort_survivors(v: &mut Vec<Vec<u32>>, tick: &mut WallTick) -> bool {
+    const RUN: usize = 1 << 14;
+    if v.len() <= RUN {
+        v.sort_unstable();
+        return true;
+    }
+    for run in v.chunks_mut(RUN) {
+        run.sort_unstable();
+        if tick.tripped_now() {
+            return false;
+        }
+    }
+    let n = v.len();
+    let mut src = std::mem::take(v);
+    let mut dst: Vec<Vec<u32>> = Vec::with_capacity(n);
+    let mut width = RUN;
+    let mut moved = 0usize;
+    while width < n {
+        dst.clear(); // what it held was moved out: empty tuples, nothing to free
+        let mut lo = 0;
+        while lo < n {
+            let mid = (lo + width).min(n);
+            let hi = (lo + 2 * width).min(n);
+            let (mut i, mut j) = (lo, mid);
+            while i < mid || j < hi {
+                let from_right = i == mid || (j < hi && src[j] < src[i]);
+                let k = if from_right { &mut j } else { &mut i };
+                dst.push(std::mem::take(&mut src[*k]));
+                *k += 1;
+                moved += 1;
+                if moved & 0xFF == 0 && tick.tripped_now() {
+                    return false;
+                }
+            }
+            lo = hi;
+        }
+        std::mem::swap(&mut src, &mut dst);
+        width *= 2;
+    }
+    *v = src;
+    true
+}
+
+/// Phase B (parallelisable): all ground RawOps for a single action.
 ///
 /// `extra_join_lits` / `join_atoms`: the stratified-grounding hook. For a
-/// stratum-2 action, `extra_join_lits` carries its gating literals — positive
-/// preconds on producer-known predicates — and `join_atoms` is init PLUS
-/// whatever stratum 1 actually produced, so the gating literals prune binding
-/// subtrees the same way statics do. Static predicates never overlap producer
-/// predicates (statics are never added), so checking both literal kinds
-/// against the union set stays exact, no false prunes. Stratum-1 callers pass
-/// `&[]` and the plain init set — byte-identical to the unstratified path.
+/// stratum-2 action, `extra_join_lits` are its gating literals (positive
+/// preconds on producer-known predicates) and `join_atoms` is init PLUS the
+/// atoms stratum 1 actually produced, so the gating literals prune binding
+/// subtrees exactly like statics do. Static predicates are disjoint from
+/// producer predicates (statics are never added), so checking BOTH literal
+/// kinds against the union set is exact. Stratum-1 callers pass `&[]` and
+/// the plain init set — byte-identical to the unstratified path.
+/// THE FLAT LEAF (0.32 Lane G): a binding's precondition and effect, built
+/// from templates compiled once an action instead of by walking the formula
+/// with a `String` binding map.
+///
+/// The string leaf builds every atom of every candidate as `(String,
+/// Vec<String>)` -- for the post-filter, for `to_dnf`, for the effect --
+/// hashes each with SipHash against the atom set and again into the intern
+/// table, and frees it; a sample of labyrinth 10 puts four tenths of the
+/// grounding in malloc/free/memmove/memcmp and a tenth in SipHash. A FLAT
+/// action (the precondition a conjunction of atoms, negated atoms, object
+/// equalities and comparisons; the effect a conjunction of adds, deletes
+/// and numeric updates; every variable a parameter; no atom wider than
+/// [`FLAT_KEY`]) needs none of it: an atom is a template and the objects'
+/// integer ids, and what the string leaf asked of the atom (is it in the
+/// atom set, what is its id in this chunk's table) is remembered per
+/// template under that integer key. The string atom is built once per
+/// distinct atom, at the moment the string leaf would first have interned
+/// it, so the table -- and the task -- is the same byte for byte
+/// (`benchmarks/ground-diff.py`; `FF_NO_FLAT_GROUND=1` is the hatch).
+const FLAT_KEY: usize = 8;
+type FlatKey = [u32; FLAT_KEY];
+
+#[derive(Clone)]
+enum FlatSlot {
+    Param(usize),
+    Const(u32),
+}
+
+struct FlatTmpl {
+    pred: Sym,
+    slots: Vec<FlatSlot>,
+    /// key -> is the atom in the atom set (asked lazily).
+    truth: FxHashMap<FlatKey, bool>,
+    /// key -> the atom's id in the chunk's table (interned lazily).
+    ids: FxHashMap<FlatKey, u32>,
+}
+
+impl FlatTmpl {
+    #[inline]
+    fn key(&self, vals: &[u32]) -> FlatKey {
+        let mut k = [u32::MAX; FLAT_KEY];
+        for (i, sl) in self.slots.iter().enumerate() {
+            k[i] = match sl {
+                FlatSlot::Param(p) => vals[*p],
+                FlatSlot::Const(c) => *c,
+            };
+        }
+        k
+    }
+    fn atom(&self, key: &FlatKey, names: &[Sym]) -> Atom {
+        (
+            self.pred.clone(),
+            key[..self.slots.len()]
+                .iter()
+                .map(|&i| names[i as usize].clone())
+                .collect(),
+        )
+    }
+    #[inline]
+    fn truth(&mut self, key: FlatKey, names: &[Sym], set: &HashSet<Atom>) -> bool {
+        if let Some(&t) = self.truth.get(&key) {
+            return t;
+        }
+        let t = set.contains(&self.atom(&key, names));
+        self.truth.insert(key, t);
+        t
+    }
+    #[inline]
+    fn id(&mut self, key: FlatKey, names: &[Sym], tab: &mut AtomIntern) -> u32 {
+        if let Some(&i) = self.ids.get(&key) {
+            return i;
+        }
+        let i = tab.id(self.atom(&key, names));
+        self.ids.insert(key, i);
+        i
+    }
+}
+
+enum FlatPre {
+    /// An atom leaf: template, negated, static (never added), deletable.
+    Atom(usize, bool, bool, bool),
+    /// An object (in)equality between two slots; `true` = negated.
+    Eq(FlatSlot, FlatSlot, bool),
+    /// `True`, or a preference (a classical planner ignores it).
+    True,
+    /// A numeric comparison, substituted as the string leaf does.
+    Comp(CompOp, Expr, Expr),
+}
+
+enum FlatEff {
+    Add(usize),
+    Del(usize),
+    /// A numeric effect: grounded by `ground_effect` itself.
+    Num(Effect),
+}
+
+/// Objects and constants by integer id, assigned on first sight.
+#[derive(Default)]
+struct FlatObjs {
+    ids: FxHashMap<Sym, u32>,
+    names: Vec<Sym>,
+}
+
+impl FlatObjs {
+    #[inline]
+    fn id(&mut self, o: &Sym) -> u32 {
+        if let Some(&i) = self.ids.get(o) {
+            return i;
+        }
+        let i = self.names.len() as u32;
+        self.ids.insert(o.clone(), i);
+        self.names.push(o.clone());
+        i
+    }
+}
+
+struct FlatAction {
+    objs: FlatObjs,
+    tmpls: Vec<FlatTmpl>,
+    /// The post-filter's literals (templates), in `join_lits` order.
+    join: Vec<usize>,
+    pre: Vec<FlatPre>,
+    eff: Vec<FlatEff>,
+}
+
+impl FlatAction {
+    /// `None` when the action is not flat (the string leaf has it).
+    fn compile(
+        action: &Action,
+        join_lits: &[(Sym, Vec<Term>)],
+        add_predicates: &HashSet<Sym>,
+        del_predicates: &HashSet<Sym>,
+    ) -> Option<FlatAction> {
+        let mut fa = FlatAction {
+            objs: FlatObjs::default(),
+            tmpls: Vec::new(),
+            join: Vec::new(),
+            pre: Vec::new(),
+            eff: Vec::new(),
+        };
+        for (p, a) in join_lits {
+            let t = fa.tmpl(action, p, a)?;
+            fa.join.push(t);
+        }
+        fa.pre_leaves(action, &action.precond, add_predicates, del_predicates)?;
+        fa.eff_leaves(action, &action.effect)?;
+        Some(fa)
+    }
+
+    fn slot(&mut self, action: &Action, t: &Term) -> Option<FlatSlot> {
+        Some(match t {
+            Term::Const(c) => FlatSlot::Const(self.objs.id(c)),
+            Term::Var(v) => FlatSlot::Param(action.params.iter().position(|(pv, _)| pv == v)?),
+        })
+    }
+
+    fn tmpl(&mut self, action: &Action, pred: &Sym, args: &[Term]) -> Option<usize> {
+        if args.len() > FLAT_KEY {
+            return None;
+        }
+        let mut slots = Vec::with_capacity(args.len());
+        for t in args {
+            slots.push(self.slot(action, t)?);
+        }
+        self.tmpls.push(FlatTmpl {
+            pred: pred.clone(),
+            slots,
+            truth: FxHashMap::default(),
+            ids: FxHashMap::default(),
+        });
+        Some(self.tmpls.len() - 1)
+    }
+
+    fn pre_leaves(
+        &mut self,
+        action: &Action,
+        f: &Formula,
+        add_predicates: &HashSet<Sym>,
+        del_predicates: &HashSet<Sym>,
+    ) -> Option<()> {
+        let atom = |fa: &mut FlatAction, p: &Sym, a: &[Term], neg: bool| -> Option<()> {
+            let t = fa.tmpl(action, p, a)?;
+            fa.pre.push(FlatPre::Atom(
+                t,
+                neg,
+                !add_predicates.contains(p),
+                del_predicates.contains(p),
+            ));
+            Some(())
+        };
+        match f {
+            Formula::And(fs) => {
+                for c in fs {
+                    self.pre_leaves(action, c, add_predicates, del_predicates)?;
+                }
+            }
+            Formula::Atom(p, a) => atom(self, p, a, false)?,
+            Formula::Eq(x, y) => {
+                let (x, y) = (self.slot(action, x)?, self.slot(action, y)?);
+                self.pre.push(FlatPre::Eq(x, y, false));
+            }
+            Formula::Not(inner) => match &**inner {
+                Formula::Atom(p, a) => atom(self, p, a, true)?,
+                Formula::Eq(x, y) => {
+                    let (x, y) = (self.slot(action, x)?, self.slot(action, y)?);
+                    self.pre.push(FlatPre::Eq(x, y, true));
+                }
+                _ => return None,
+            },
+            Formula::True | Formula::Pref(_, _) => self.pre.push(FlatPre::True),
+            Formula::Comp(op, l, r) => self.pre.push(FlatPre::Comp(*op, l.clone(), r.clone())),
+            _ => return None,
+        }
+        Some(())
+    }
+
+    fn eff_leaves(&mut self, action: &Action, e: &Effect) -> Option<()> {
+        match e {
+            Effect::And(es) => {
+                for c in es {
+                    self.eff_leaves(action, c)?;
+                }
+            }
+            Effect::Add(p, a) => {
+                let t = self.tmpl(action, p, a)?;
+                self.eff.push(FlatEff::Add(t));
+            }
+            Effect::Del(p, a) => {
+                let t = self.tmpl(action, p, a)?;
+                self.eff.push(FlatEff::Del(t));
+            }
+            Effect::Num(..) => self.eff.push(FlatEff::Num(e.clone())),
+            _ => return None,
+        }
+        Some(())
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn ground_action(
     action: &Action,
@@ -1324,10 +2025,14 @@ fn ground_action(
     del_predicates: &HashSet<Sym>,
     extra_join_lits: &[(Sym, Vec<Term>)],
     dnf_static: bool,
-    skip_bindings: Option<&FxHashSet<Vec<Sym>>>,
+    // Bindings already emitted (fixpoint rounds), each as its parameters'
+    // FIRST domain index of the object bound (`DomPos`'s first entry).
+    skip_bindings: Option<&FxHashSet<Vec<u32>>>,
     wall: Option<&GroundWall>,
     mcv_threshold: Option<f64>,
-) -> Vec<RawOp> {
+    // Bindings this call may hand out (`u64::MAX`: no cap); see `WallTick::cap`.
+    cap: u64,
+) -> RawChunk {
     let static_lits = static_top_atoms(&action.precond, add_predicates);
     let param_vars: Vec<Sym> = action.params.iter().map(|(v, _)| v.clone()).collect();
     // Restrict each parameter's domain by its STATIC UNARY preconditions before
@@ -1347,7 +2052,38 @@ fn ground_action(
     let mut join_lits = static_lits;
     join_lits.extend(extra_join_lits.iter().cloned());
     let mut out = Vec::new();
-    let mut tick = WallTick { wall, n: 0 };
+    let mut tab = AtomIntern::default();
+    // The flat leaf folds static literals as `to_dnf` does under
+    // `dnf_static`; with that hatched off the string leaf keeps the action.
+    let mut flat = (dnf_static && std::env::var("FF_NO_FLAT_GROUND").is_err())
+        .then(|| FlatAction::compile(action, &join_lits, add_predicates, del_predicates))
+        .flatten();
+    let mut vals: Vec<u32> = Vec::with_capacity(param_vars.len());
+    // domain index -> the flat leaf's object id (asked once a value).
+    let mut flat_ids: Vec<Vec<u32>> = domains.iter().map(|d| vec![u32::MAX; d.len()]).collect();
+    // domain index -> the first index of the same object (a domain may list
+    // an object twice): the key `skip_bindings` holds.
+    let canon: Vec<Vec<u32>> = if skip_bindings.is_some() {
+        domains
+            .iter()
+            .map(|d| {
+                let mut first: FxHashMap<&Sym, u32> = FxHashMap::default();
+                d.iter()
+                    .enumerate()
+                    .map(|(i, o)| *first.entry(o).or_insert(i as u32))
+                    .collect()
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut skip_key: Vec<u32> = Vec::with_capacity(param_vars.len());
+    let mut tick = WallTick {
+        wall,
+        n: 0,
+        cap,
+        capped: false,
+    };
     for_each_binding(
         &action.params,
         &domains,
@@ -1355,20 +2091,155 @@ fn ground_action(
         join_atoms,
         &mut tick,
         mcv,
-        |b| {
+        |idx, lazy| {
             // Fixpoint rounds (0.12 Phase 3): a binding emitted in an earlier
             // round is final — skip it wholesale (its DNF conjuncts came
             // together), so each round pays only for NEW bindings' emission.
             if let Some(skip) = skip_bindings {
-                let args: Vec<Sym> = param_vars.iter().map(|v| b[v].clone()).collect();
-                if skip.contains(&args) {
+                skip_key.clear();
+                skip_key.extend(idx.iter().enumerate().map(|(p, &di)| canon[p][di as usize]));
+                if skip.contains(skip_key.as_slice()) {
                     return;
                 }
+            }
+            if let Some(fa) = flat.as_mut() {
+                // The string leaf below, step for step, on integer keys.
+                vals.clear();
+                for (p, &di) in idx.iter().enumerate() {
+                    let slot = &mut flat_ids[p][di as usize];
+                    if *slot == u32::MAX {
+                        *slot = fa.objs.id(&domains[p][di as usize]);
+                    }
+                    vals.push(*slot);
+                }
+                let FlatAction {
+                    objs,
+                    tmpls,
+                    join,
+                    pre,
+                    eff,
+                } = fa;
+                // the post-filter
+                for &t in join.iter() {
+                    let k = tmpls[t].key(&vals);
+                    if !tmpls[t].truth(k, &objs.names, join_atoms) {
+                        return;
+                    }
+                }
+                // the precondition: one conjunct, or statically false
+                let mut pos: Vec<(usize, FlatKey)> = Vec::new();
+                let mut neg: Vec<(usize, FlatKey)> = Vec::new();
+                let mut num_pre: Vec<RawNumPre> = Vec::new();
+                let val = |sl: &FlatSlot| match sl {
+                    FlatSlot::Param(p) => vals[*p],
+                    FlatSlot::Const(c) => *c,
+                };
+                for leaf in pre.iter() {
+                    if dnf_wall_hit() {
+                        return;
+                    }
+                    match leaf {
+                        FlatPre::True => {}
+                        FlatPre::Eq(x, y, negated) => {
+                            if (val(x) == val(y)) == *negated {
+                                return;
+                            }
+                        }
+                        FlatPre::Comp(op, l, r) => {
+                            let b = lazy.get(&action.params, &domains, idx);
+                            num_pre.push((*op, subst_expr(l, b), subst_expr(r, b)));
+                        }
+                        FlatPre::Atom(t, negated, is_static, deletable) => {
+                            let k = tmpls[*t].key(&vals);
+                            if *is_static {
+                                let truth = tmpls[*t].truth(k, &objs.names, join_atoms);
+                                match (truth, *negated) {
+                                    (false, false) => return,
+                                    (false, true) => continue,
+                                    (true, false) if !deletable => continue,
+                                    (true, true) if !deletable => return,
+                                    _ => {}
+                                }
+                            }
+                            if *negated {
+                                neg.push((*t, k));
+                            } else {
+                                pos.push((*t, k));
+                            }
+                        }
+                    }
+                }
+                // the effect, interned first as the string leaf does
+                let mut add_ids: Vec<u32> = Vec::new();
+                let mut del_ids: Vec<u32> = Vec::new();
+                let mut num: Vec<RawNumEff> = Vec::new();
+                for e in eff.iter() {
+                    if let FlatEff::Num(ne) = e {
+                        let mut r = REff {
+                            add: vec![],
+                            del: vec![],
+                            num: vec![],
+                            cond: vec![],
+                        };
+                        let b = lazy.get(&action.params, &domains, idx);
+                        ground_effect(ne, b, objects_of_type, &empty_conj(), &mut r, None);
+                        num.append(&mut r.num);
+                    }
+                }
+                for e in eff.iter() {
+                    if let FlatEff::Add(t) = e {
+                        let k = tmpls[*t].key(&vals);
+                        add_ids.push(tmpls[*t].id(k, &objs.names, &mut tab));
+                    }
+                }
+                for e in eff.iter() {
+                    if let FlatEff::Del(t) = e {
+                        let k = tmpls[*t].key(&vals);
+                        del_ids.push(tmpls[*t].id(k, &objs.names, &mut tab));
+                    }
+                }
+                let (n_pos, n_neg, n_add) =
+                    (pos.len() as u32, neg.len() as u32, add_ids.len() as u32);
+                let mut lits =
+                    Vec::with_capacity(pos.len() + neg.len() + add_ids.len() + del_ids.len());
+                for (t, k) in pos.into_iter().chain(neg) {
+                    lits.push(tmpls[t].id(k, &objs.names, &mut tab));
+                }
+                lits.extend_from_slice(&add_ids);
+                lits.extend_from_slice(&del_ids);
+                let mut display = String::with_capacity(
+                    action.name.len()
+                        + idx
+                            .iter()
+                            .enumerate()
+                            .map(|(p, &di)| domains[p][di as usize].len() + 1)
+                            .sum::<usize>(),
+                );
+                display.push_str(&action.name);
+                for (p, &di) in idx.iter().enumerate() {
+                    display.push(' ');
+                    display.push_str(&domains[p][di as usize]);
+                }
+                out.push(RawOp {
+                    display,
+                    lits,
+                    n_pos,
+                    n_neg,
+                    n_add,
+                    num_pre,
+                    num,
+                    cond: CondRows::default(),
+                    multi: false,
+                    monitored: action.monitored,
+                    tab: 0,
+                });
+                return;
             }
             // The enumeration already pruned on every static literal decidable
             // during binding; this post-filter keeps the remainder (literals
             // with quantified/unknown variables) AND stays the semantic oracle
             // for the pruning — the surviving set is identical by construction.
+            let b = lazy.get(&action.params, &domains, idx);
             for (p, a) in &join_lits {
                 let ga = subst_args(a, b);
                 if !join_atoms.contains(&(p.clone(), ga)) {
@@ -1382,6 +2253,9 @@ fn ground_action(
             };
             let st = dnf_static.then_some(&stx);
             let dnf = to_dnf(&action.precond, b, false, objects_of_type, st);
+            if dnf.is_empty() {
+                return; // the precondition is statically false: no op, nothing to ground
+            }
             let multi = dnf.len() > 1;
             let mut eff = REff {
                 add: vec![],
@@ -1403,25 +2277,135 @@ fn ground_action(
             } else {
                 format!("{} {}", action.name, args.join(" "))
             };
-            for conj in &dnf {
+            // Pack: the effect once a binding, shared by every DNF conjunct.
+            let n_add = eff.add.len() as u32;
+            let eff_ids: Vec<u32> = eff
+                .add
+                .into_iter()
+                .chain(eff.del)
+                .map(|a| tab.id(a))
+                .collect();
+            let mut cond = CondRows::default();
+            for rc in eff.cond {
+                cond.push(rc, &mut tab);
+            }
+            for conj in dnf {
+                let (n_pos, n_neg) = (conj.pos.len() as u32, conj.neg.len() as u32);
+                let mut lits = Vec::with_capacity((n_pos + n_neg) as usize + eff_ids.len());
+                lits.extend(conj.pos.into_iter().chain(conj.neg).map(|a| tab.id(a)));
+                lits.extend_from_slice(&eff_ids);
                 out.push(RawOp {
                     display: display.clone(),
-                    pos: conj.pos.clone(),
-                    neg: conj.neg.clone(),
-                    num_pre: conj.num.clone(),
-                    eff: REff {
-                        add: eff.add.clone(),
-                        del: eff.del.clone(),
-                        num: eff.num.clone(),
-                        cond: eff.cond.clone(),
-                    },
+                    lits,
+                    n_pos,
+                    n_neg,
+                    n_add,
+                    num_pre: conj.num,
+                    num: eff.num.clone(),
+                    cond: cond.clone(),
                     multi,
                     monitored: action.monitored,
+                    tab: 0,
                 });
             }
         },
     );
-    out
+    if tick.capped {
+        return RawChunk {
+            capped: true,
+            ..Default::default()
+        };
+    }
+    RawChunk {
+        ops: out,
+        atoms: tab.finish(),
+        capped: false,
+    }
+}
+
+/// THE HEAP PROFILE BY FIELD (0.32 Lane G, `FF_GROUND_DEBUG=1`): the bytes
+/// Phase B's candidate ops hold on the heap when enumeration ends, named by
+/// the field that owns them, and the allocations behind them (the allocator
+/// rounds each to 16 bytes, so the count is its own cost). A walk over
+/// capacities: exact for what the ops own, silent about the allocator's
+/// slack. This is the receipt that named the string form's fat field
+/// (`probes-0.32/ground/`): caldera 3, 8.4 GB in 235M allocations, 44 % of
+/// it positive-precondition atoms. Never affects the grounding.
+fn raw_bytes_debug(raws: &[RawOp], tabs: &[Vec<Atom>]) {
+    if std::env::var("FF_GROUND_DEBUG").is_err() {
+        return;
+    }
+    use std::mem::size_of;
+    // (bytes, allocations)
+    type Acc = (usize, usize);
+    fn flat<T>(acc: &mut Acc, v: &Vec<T>) {
+        if v.capacity() > 0 {
+            acc.0 += v.capacity() * size_of::<T>();
+            acc.1 += 1;
+        }
+    }
+    let mut f: [(&str, Acc); 8] = [
+        ("display", (0, 0)),
+        ("literals (pos|neg|add|del)", (0, 0)),
+        ("pre num", (0, 0)),
+        ("eff num", (0, 0)),
+        ("cond literals", (0, 0)),
+        ("cond rows", (0, 0)),
+        ("cond num", (0, 0)),
+        ("atom tables (the strings)", (0, 0)),
+    ];
+    let mut rows = 0usize;
+    for r in raws {
+        if r.display.capacity() > 0 {
+            f[0].1 .0 += r.display.capacity();
+            f[0].1 .1 += 1;
+        }
+        flat(&mut f[1].1, &r.lits);
+        flat(&mut f[2].1, &r.num_pre);
+        flat(&mut f[3].1, &r.num);
+        flat(&mut f[4].1, &r.cond.lits);
+        flat(&mut f[5].1, &r.cond.rows);
+        flat(&mut f[6].1, &r.cond.nums);
+        rows += r.cond.len();
+    }
+    let mut n_atoms = 0usize;
+    for tab in tabs {
+        flat(&mut f[7].1, tab);
+        n_atoms += tab.len();
+        for (p, a) in tab {
+            let acc = &mut f[7].1;
+            acc.0 += p.capacity() + a.capacity() * size_of::<Sym>();
+            acc.1 += (p.capacity() > 0) as usize + (a.capacity() > 0) as usize;
+            for x in a {
+                acc.0 += x.capacity();
+                acc.1 += (x.capacity() > 0) as usize;
+            }
+        }
+    }
+    let total: usize = f.iter().map(|x| x.1 .0).sum::<usize>() + std::mem::size_of_val(raws);
+    let allocs: usize = f.iter().map(|x| x.1 .1).sum();
+    eprintln!(
+        "ground raw: {} candidate ops, {} conditional-effect rows, {} atoms in {} tables, \
+         {} bytes owned in {} allocations, resident {}",
+        raws.len(),
+        rows,
+        n_atoms,
+        tabs.len(),
+        total,
+        allocs,
+        crate::mem::resident_bytes().map_or("?".to_string(), |b| b.to_string())
+    );
+    for (name, (bytes, n)) in f {
+        if bytes > 0 {
+            eprintln!(
+                "ground raw:   {:<30} {:>14} bytes {:>5.1} %  {:>11} allocations",
+                name,
+                bytes,
+                100.0 * bytes as f64 / total.max(1) as f64,
+                n
+            );
+        }
+    }
 }
 
 // ----- sequential interner for phase C -------------------------------------
@@ -1491,8 +2475,7 @@ impl Interner {
     }
 }
 
-/// A mid-transit operator: fact ids interned, numeric already resolved,
-/// negatives still riding as raw strings.
+/// A mid-form operator: fact ids interned, numeric resolved, neg still string.
 #[allow(clippy::type_complexity)]
 struct MidOp {
     display: String,
@@ -1505,39 +2488,64 @@ struct MidOp {
     del_atoms: Vec<(Sym, Vec<Sym>)>,
     num_eff: Vec<NumEff>,
     reads: Vec<u32>,
-    /// Conditional effects, already interned — negative conditions get
-    /// checked straight at apply time, so no complementary-fact compilation
-    /// is owed here.
+    /// interned conditional effects (negative conditions checked directly at
+    /// apply time, so they need no complementary-fact compilation)
     cond: Vec<CondEff>,
-    /// Per-conditional-effect `(add_atoms, del_atoms)`, held onto for the
-    /// complementary toggling of negated facts the final-op pass does.
+    /// per-conditional-effect (add_atoms, del_atoms) — kept for complementary
+    /// toggling of negated facts in the final-op pass
     cond_atoms: Vec<CondAtoms>,
-    /// This op is wired into the shared monitor block (0.8 Phase 2).
+    /// this op applies the shared monitor block (0.8 Phase 2)
     monitored: bool,
 }
 
-/// A conditional effect's `(add_atoms, del_atoms)`, still string form —
-/// held for the complementary-fact toggling the final-op pass runs.
+/// A conditional effect's `(add_atoms, del_atoms)` string form, kept for
+/// complementary-fact toggling in the final-op pass.
 type CondAtoms = (Vec<(Sym, Vec<Sym>)>, Vec<(Sym, Vec<Sym>)>);
 
-/// Intern one string-form conditional effect — shared by the per-op Phase-C
-/// loop and the shared monitor block. Hands back the interned [`CondEff`]
-/// plus its [`CondAtoms`]. Condition reads never get logged as op reads: an
-/// undefined fluent inside a condition just means the effect stays quiet.
+/// Intern one string-form conditional effect (shared by the per-op Phase-C
+/// loop and the shared monitor block). Returns the interned [`CondEff`] plus
+/// its [`CondAtoms`]. Condition reads are NOT recorded as op reads: an
+/// undefined fluent in a condition means it simply won't fire.
 fn intern_cond(intern: &mut Interner, rc: &RCondEff) -> (CondEff, CondAtoms) {
-    let cond_pos: Vec<u32> = rc.cond_pos.iter().map(|k| intern.fact(k)).collect();
-    let cond_neg: Vec<u32> = rc.cond_neg.iter().map(|k| intern.fact(k)).collect();
+    intern_cond_parts(
+        intern,
+        rc.cond_pos.iter(),
+        rc.cond_neg.iter(),
+        &rc.cond_num,
+        rc.add.iter(),
+        rc.del.iter(),
+        &rc.num,
+    )
+}
+
+/// [`intern_cond`] over borrowed atoms, whatever holds them (a string-form
+/// row, or a packed row's atom-table entries). The intern ORDER is the
+/// contract -- condition, then adds, dels, numerics -- since first reference
+/// is what numbers a fact.
+fn intern_cond_parts<'a>(
+    intern: &mut Interner,
+    cond_pos: impl Iterator<Item = &'a Atom>,
+    cond_neg: impl Iterator<Item = &'a Atom>,
+    rc_cond_num: &[RawNumPre],
+    add: impl Iterator<Item = &'a Atom>,
+    del: impl Iterator<Item = &'a Atom>,
+    rc_num: &[RawNumEff],
+) -> (CondEff, CondAtoms) {
+    let cond_pos: Vec<u32> = cond_pos.map(|k| intern.fact(k)).collect();
+    let cond_neg: Vec<u32> = cond_neg.map(|k| intern.fact(k)).collect();
     let mut cond_num = Vec::new();
-    for (op, l, rr) in &rc.cond_num {
+    for (op, l, rr) in rc_cond_num {
         let mut rd = Vec::new();
         let lhs = intern.resolve_expr(l, &mut rd);
         let rhs = intern.resolve_expr(rr, &mut rd);
         cond_num.push(NumPre { op: *op, lhs, rhs });
     }
-    let cadd: Vec<u32> = rc.add.iter().map(|k| intern.fact(k)).collect();
-    let cdel: Vec<u32> = rc.del.iter().map(|k| intern.fact(k)).collect();
+    let add_atoms: Vec<Atom> = add.cloned().collect();
+    let del_atoms: Vec<Atom> = del.cloned().collect();
+    let cadd: Vec<u32> = add_atoms.iter().map(|k| intern.fact(k)).collect();
+    let cdel: Vec<u32> = del_atoms.iter().map(|k| intern.fact(k)).collect();
     let mut cnum = Vec::new();
-    for (op, fname, fargs, val) in &rc.num {
+    for (op, fname, fargs, val) in rc_num {
         let target = intern.fluent(fname, fargs);
         let mut rd = Vec::new();
         let value = intern.resolve_expr(val, &mut rd);
@@ -1556,7 +2564,7 @@ fn intern_cond(intern: &mut Interner, rc: &RCondEff) -> (CondEff, CondAtoms) {
             del: cdel,
             num: cnum,
         },
-        (rc.add.clone(), rc.del.clone()),
+        (add_atoms, del_atoms),
     )
 }
 
@@ -1573,27 +2581,26 @@ pub fn ground(domain: &Domain, problem: &Problem, threads: usize) -> Outcome {
     ground_v(domain, problem, threads, false, false, false, true, true)
 }
 
-/// Like [`ground_stratified`] but with reached-restricted FIXPOINT
-/// enumeration (0.12 Phase 3): enumeration cost tracks the REACHABLE op set
-/// instead of the typed product — elevator-11 p04 drops from 5.7 GB to
-/// 48.8 MB transient. The SURVIVING op set matches the other entries exactly,
-/// but fact-id first-reference order drifts — doomed candidates are never
-/// enumerated, so they never get to intern atoms early — and search
-/// tie-breaks move with that drift, which cost sokoban-t real coverage in
-/// the corpus A/B. So the corpus solve paths stay parked on
-/// [`ground_stratified`]; the temporal SESSION (the game track) runs this
-/// entry instead, where the memory win is the whole point and no scoreboard
-/// baseline gets disturbed. `FF_NO_FIXPOINT_GROUND=1` pulls the fallback.
+/// Like [`ground_stratified`] with reached-restricted FIXPOINT enumeration
+/// (0.12 Phase 3): enumeration cost tracks the REACHABLE op set instead of
+/// the typed product (elevator-11 p04: 5.7 GB → 48.8 MB transient). The
+/// SURVIVING op set is identical to the other entries, but fact-id
+/// first-reference order shifts (doomed candidates are never enumerated, so
+/// they no longer intern atoms early) — search tie-breaks move with it,
+/// which cost sokoban-t real coverage in the corpus A/B. The corpus solve
+/// paths therefore stay on [`ground_stratified`]; the temporal SESSION (the
+/// game track) uses this entry, where the memory win is the point and no
+/// scoreboard baseline is disturbed. `FF_NO_FIXPOINT_GROUND=1` falls back.
 pub fn ground_fixpoint(domain: &Domain, problem: &Problem, threads: usize) -> Outcome {
     ground_v(domain, problem, threads, false, true, true, false, false)
 }
 
-/// Like [`ground`], but with stratified Phase B (see the block in `ground_v`):
+/// Like [`ground`], with stratified Phase B (see the block in `ground_v`):
 /// actions gated on producer-known predicates ground join-restricted to the
-/// atoms stratum 1 actually produced. Post-reachability op set and order
-/// match [`ground`] exactly; fact-id first-reference order can differ, so the
-/// classical path stays parked on the plain entry. This UNWALLED form is the
-/// temporal RE-GROUND-FOR-VERIFICATION entry (`temporal::validate`, plus the
+/// atoms stratum 1 produced. Same post-reachability op set and order; fact-id
+/// first-reference order may differ from [`ground`], so the classical path
+/// stays on the plain entry. This UNWALLED form is the temporal
+/// RE-GROUND-FOR-VERIFICATION entry (`temporal::validate`, plus the
 /// inspection probes): a plan already found must still be groundable after
 /// the wall. The temporal SOLVE paths use [`ground_stratified_walled`].
 pub fn ground_stratified(domain: &Domain, problem: &Problem, threads: usize) -> Outcome {
@@ -1613,9 +2620,8 @@ pub fn ground_stratified_walled(domain: &Domain, problem: &Problem, threads: usi
     ground_v(domain, problem, threads, false, true, false, true, true)
 }
 
-/// Hands back the grounded Task no matter what — skips past goal
-/// TRUE/FALSE/undefined verdicts entirely. `None` only on a fatal empty-type
-/// error, nothing softer.
+/// Always return the grounded Task (skips goal TRUE/FALSE/undefined verdicts);
+/// None only on a fatal empty-type error.
 pub fn ground_task(domain: &Domain, problem: &Problem, threads: usize) -> Option<PackedTask> {
     match ground_v(domain, problem, threads, true, false, false, false, false) {
         Outcome::Task(t) => Some(t),
@@ -1623,9 +2629,9 @@ pub fn ground_task(domain: &Domain, problem: &Problem, threads: usize) -> Option
     }
 }
 
-/// Build the `type -> objects` map, honoring the full type hierarchy —
-/// subtypes ride along, `OBJECT` catches everything. Shared ground truth for
-/// grounding and for the PDDL3 compiler's forall-preference expansion.
+/// Build the `type -> objects` map honoring the type hierarchy (subtypes
+/// included; `OBJECT` is every object). Shared by grounding and the PDDL3
+/// compiler's forall-preference expansion.
 pub fn objects_by_type(domain: &Domain, problem: &Problem) -> HashMap<Sym, Vec<Sym>> {
     let mut type_parent: HashMap<Sym, Sym> = domain.type_parent.iter().cloned().collect();
     let mut all_objects: Vec<(Sym, Sym)> = domain.constants.clone();
@@ -1887,69 +2893,241 @@ fn ground_v(
     // fixture: 197k of 211k candidates real) pay only the round overhead.
     // MCV stays active INSIDE each round's enumeration, and within-round
     // emission keeps the sort-back (the composition tests/mcv_ground.rs).
-    let fixpoint_raws: Option<Vec<RawOp>> = if routed_fixpoint
-        || (fixpoint && std::env::var("FF_NO_FIXPOINT_GROUND").is_err())
-    {
+    // The atom tables the candidate ops index (`RawOp::tab`), one per
+    // `ground_action` call that returned ops.
+    let mut tabs: Vec<Vec<Atom>> = Vec::new();
+    // SEMI-NAIVE ROUNDS (0.32 Lane G; `FF_NO_SEMINAIVE=1` is the hatch). A
+    // round used to re-enumerate every action against everything reached
+    // and throw away the bindings it had already emitted: the work was
+    // rounds x task, and a chain domain has many rounds (openstacks 29:
+    // 0.8 s on the plain route, 13.7 s here). A binding that is NEW in a
+    // round must match at least one of its gating literals against an atom
+    // that was new in the round before, so from round two on each action
+    // is enumerated once per gating literal with THAT literal joined
+    // against the new atoms only -- they sit in the join set a second time
+    // under a marked predicate name no PDDL can spell, and the literal is
+    // renamed to it -- and every other literal against everything reached.
+    // The round's new ops are then put in binding order (row-major over
+    // the restricted domains), which is the order the full re-enumeration
+    // emitted them in: the op stream is the same, op for op.
+    let route_rounds_dbg = std::env::var("FF_GROUND_DEBUG").is_ok();
+    let run_fixpoint = |tabs: &mut Vec<Vec<Atom>>, canon: bool| -> Vec<RawOp> {
+        const MARK: &str = "\u{1}new ";
+        let semi = std::env::var("FF_NO_SEMINAIVE").is_err();
         let dyn_lits: Vec<Vec<(Sym, Vec<Term>)>> = domain
             .actions
             .iter()
             .map(|a| gating_top_atoms(&a.precond, &add_predicates))
             .collect();
+        // Everything reached, plus (semi-naive) the last round's new atoms
+        // again under the marked name.
         let mut reached = init_atom_set.clone();
-        let mut emitted: Vec<FxHashSet<Vec<Sym>>> =
+        let mut delta: Vec<Atom> = Vec::new();
+        let mut emitted: Vec<FxHashSet<Vec<u32>>> =
             (0..n_actions).map(|_| FxHashSet::default()).collect();
         let mut per_action: Vec<Vec<RawOp>> = (0..n_actions).map(|_| Vec::new()).collect();
-        let action_idx: Vec<usize> = (0..n_actions).collect();
+        // Per action, per parameter: object -> its index in the restricted
+        // domain (the binding order's key). Built on the first round that
+        // needs it.
+        let build_dom_pos = || -> Vec<DomPos> {
+            domain
+                .actions
+                .iter()
+                .map(|a| {
+                    let sl = static_top_atoms(&a.precond, &add_predicates);
+                    restricted_domains(a, &objects_of_type, &init_unary, &sl)
+                        .iter()
+                        .map(|d| {
+                            let mut m: FxHashMap<Sym, Vec<u32>> = FxHashMap::default();
+                            for (i, o) in d.iter().enumerate() {
+                                m.entry(o.clone()).or_default().push(i as u32);
+                            }
+                            m
+                        })
+                        .collect()
+                })
+                .collect()
+        };
+        let dom_pos: Vec<DomPos> = build_dom_pos();
+        let mut round = 0usize;
         loop {
-            let chunks: Vec<Vec<RawOp>> = par::par_map(&action_idx, threads, |&ai| {
+            round += 1;
+            // Incremental only while the new atoms are a small part of what
+            // is reached: when most of it is new, one literal pass per
+            // gating literal finds every binding several times over and the
+            // full round is the cheaper one (caldera 12, 924k ops in a few
+            // fat rounds: 11.8 s by full rounds, 15.2 s incrementally). The
+            // two give the same ops in the same order, so a round is free
+            // to choose.
+            let incremental = semi && round > 1 && delta.len() * 4 < reached.len();
+            let round_t0 = std::time::Instant::now();
+            // One job per action -- or, incrementally, per (action, gating
+            // literal whose predicate gained an atom last round).
+            let jobs: Vec<(usize, Vec<JoinLit>)> = if !incremental {
+                (0..n_actions)
+                    .map(|ai| (ai, dyn_lits[ai].clone()))
+                    .collect()
+            } else {
+                let new_preds: HashSet<&Sym> = delta.iter().map(|(p, _)| p).collect();
+                let mut jobs = Vec::new();
+                for (ai, lits) in dyn_lits.iter().enumerate() {
+                    for i in 0..lits.len() {
+                        if new_preds.contains(&lits[i].0) {
+                            let mut marked = lits.clone();
+                            marked[i].0 = format!("{MARK}{}", marked[i].0);
+                            jobs.push((ai, marked));
+                        }
+                    }
+                }
+                jobs
+            };
+            let chunks: Vec<RawChunk> = par::par_map(&jobs, threads, |(ai, lits)| {
                 ground_action(
-                    &domain.actions[ai],
+                    &domain.actions[*ai],
                     &objects_of_type,
                     &init_unary,
                     &reached,
                     &add_predicates,
                     &del_predicates,
-                    &dyn_lits[ai],
+                    lits,
                     dnf_static,
-                    Some(&emitted[ai]),
+                    Some(&emitted[*ai]),
                     gwall.as_ref(),
                     mcv_threshold,
+                    u64::MAX,
                 )
             });
-            let mut new_atom = false;
-            for (ai, ops) in chunks.into_iter().enumerate() {
-                for op in ops {
-                    let args: Vec<Sym> = op
-                        .display
-                        .split_whitespace()
-                        .skip(1)
-                        .map(|s| s.to_string())
-                        .collect();
-                    emitted[ai].insert(args);
-                    for (p, a) in op
-                        .eff
-                        .add
+            let enum_secs = round_t0.elapsed().as_secs_f64();
+            let mut next_delta: Vec<Atom> = Vec::new();
+            let mut round_ops: Vec<Vec<RawOp>> = (0..n_actions).map(|_| Vec::new()).collect();
+            for ((ai, _), chunk) in jobs.iter().zip(chunks) {
+                let ai = *ai;
+                let RawChunk { ops, atoms, .. } = chunk;
+                if ops.is_empty() {
+                    continue;
+                }
+                let tab = tabs.len() as u32;
+                // The binding is the display's LAST `n` words. (It was "all
+                // but the first" until 0.32, which is not the binding when
+                // the action's own name has a space in it: such an op was
+                // never recognised as emitted, and came out once a round --
+                // pathways-metric-time grounded every op twice.)
+                let n_params = domain.actions[ai].params.len();
+                // Bindings first emitted by THIS chunk: a binding's DNF
+                // conjuncts are several ops with one binding, and all of
+                // them are kept; the same binding from a later literal's
+                // pass is a repeat, and none are.
+                let mut fresh: FxHashSet<Vec<u32>> = FxHashSet::default();
+                for mut op in ops {
+                    // ... as each word's first index in its parameter's
+                    // domain, the key `ground_action` skips by.
+                    let words: Vec<&str> = op.display.split_whitespace().collect();
+                    let args: Vec<u32> = words[words.len().saturating_sub(n_params)..]
                         .iter()
-                        .chain(op.eff.cond.iter().flat_map(|ce| ce.add.iter()))
-                    {
+                        .zip(&dom_pos[ai])
+                        .map(|(w, m)| {
+                            m.get(*w)
+                                .and_then(|l| l.first())
+                                .copied()
+                                .unwrap_or(u32::MAX)
+                        })
+                        .collect();
+                    if !fresh.contains(&args) {
+                        if !emitted[ai].insert(args.clone()) {
+                            continue;
+                        }
+                        fresh.insert(args);
+                    }
+                    for id in op.add().iter().copied().chain(op.cond.adds()) {
+                        let (p, a) = &atoms[id as usize];
                         if add_predicates.contains(p) && reached.insert((p.clone(), a.clone())) {
-                            new_atom = true;
+                            next_delta.push((p.clone(), a.clone()));
                         }
                     }
-                    per_action[ai].push(op);
+                    op.tab = tab;
+                    round_ops[ai].push(op);
                 }
+                tabs.push(atoms);
             }
-            if !new_atom {
+            for (ai, mut ops) in round_ops.into_iter().enumerate() {
+                if incremental && !ops.is_empty() {
+                    ops = in_binding_order(ops, domain.actions[ai].params.len(), &dom_pos[ai]);
+                }
+                per_action[ai].extend(ops);
+            }
+            if route_rounds_dbg {
+                eprintln!(
+                    "ground round {round}: {} ({} jobs), {} ops so far, {} reached, {} new atoms, {:.2} s ({enum_secs:.2} enumerating)",
+                    if incremental { "incremental" } else { "full" },
+                    jobs.len(),
+                    per_action.iter().map(Vec::len).sum::<usize>(),
+                    reached.len(),
+                    next_delta.len(),
+                    round_t0.elapsed().as_secs_f64()
+                );
+            }
+            if next_delta.is_empty() {
                 break;
             }
+            if semi {
+                for (p, a) in delta.drain(..) {
+                    reached.remove(&(format!("{MARK}{p}"), a));
+                }
+                for (p, a) in &next_delta {
+                    reached.insert((format!("{MARK}{p}"), a.clone()));
+                }
+            }
+            delta = next_delta;
         }
-        Some(per_action.into_iter().flatten().collect::<Vec<RawOp>>())
-    } else {
-        None
+        // THE PLAIN ORDER (0.32 Lane G, the overflow route only). Rounds
+        // order an action's ops by when they became reachable, and a task
+        // whose ops are the plain route's in another order is searched
+        // differently: the second A/B (`route-ab2.txt`) gained labyrinth 7,
+        // 9 and 13 and lost labyrinth 16 and thoughtful 2 that way, every
+        // one of them the same in three passes, none of them grounding
+        // time. So an action's ops, all rounds together, are put back in
+        // binding order -- the order the plain enumeration emits the same
+        // bindings in -- and the route hands the search the plain task.
+        if canon {
+            for (ai, ops) in per_action.iter_mut().enumerate() {
+                let n = domain.actions[ai].params.len();
+                *ops = in_binding_order(std::mem::take(ops), n, &dom_pos[ai]);
+            }
+        }
+        per_action.into_iter().flatten().collect::<Vec<RawOp>>()
     };
-    let raws: Vec<RawOp> = if let Some(r) = fixpoint_raws {
-        r
-    } else {
+    let fix_on = std::env::var("FF_NO_FIXPOINT_GROUND").is_err();
+    let fixpoint_raws: Option<Vec<RawOp>> =
+        (routed_fixpoint || (fixpoint && fix_on)).then(|| run_fixpoint(&mut tabs, false));
+    // THE OVERFLOW ROUTE (0.32 Lane G). The plain enumeration keeps every
+    // binding its static literals admit; the reachability pass then keeps
+    // the few that can ever fire -- caldera 3 keeps 2.1M candidates for
+    // 8,497 ops, 44 s and 8 GB before it has a task. The fixpoint
+    // enumeration above joins on what is REACHED and grounds that task in a
+    // second, but it numbers facts by its own first references and orders
+    // an action's ops by the round they became reachable in, so it cannot
+    // simply be the default: every task the boards solve would be searched
+    // in a different order. So the plain route runs first, as always, under
+    // a candidate meter: a task under `FF_FIXPOINT_CANDIDATES` (250,000)
+    // bindings an action and in all is grounded exactly as before, byte for
+    // byte. One that overflows is abandoned and grounded by the fixpoint
+    // enumeration instead. Counts decide, never the clock: deterministic.
+    // ON BY DEFAULT since 2026-12-06 (`route-ab5.txt`, 389 instances:
+    // gained 14, lost 0). Its first A/B lost labyrinth, where every
+    // candidate is a real op: the route then cost twice the plain
+    // enumeration and handed the search the ops in another order. The
+    // integer enumeration took the time and the plain order (below, in
+    // `run_fixpoint`) the rest. `FF_NO_FIXPOINT_OVERFLOW=1` (or
+    // `FF_FIXPOINT_OVERFLOW=0`) turns it off.
+    let overflow_cap: Option<u64> = (!fixpoint
+        && !validate
+        && !stratified
+        && fix_on
+        && std::env::var("FF_FIXPOINT_OVERFLOW").map_or(true, |v| v != "0")
+        && std::env::var("FF_NO_FIXPOINT_OVERFLOW").is_err())
+    .then(|| env_f64("FF_FIXPOINT_CANDIDATES", 250_000.0) as u64);
+    // The plain enumeration; `None` when it passed `cap` (see above).
+    let run_plain = |cap: u64, tabs: &mut Vec<Vec<Atom>>| -> Option<Vec<RawOp>> {
         let strat_on = stratified && std::env::var("FF_NO_STRAT_GROUND").is_err();
         let mut gating_of: Vec<Vec<(Sym, Vec<Term>)>> = vec![Vec::new(); n_actions];
         if strat_on {
@@ -2003,7 +3181,7 @@ fn ground_v(
         let idx1: Vec<usize> = (0..n_actions)
             .filter(|&i| gating_of[i].is_empty())
             .collect();
-        let chunks1: Vec<Vec<RawOp>> = par::par_map(&idx1, threads, |&ai| {
+        let chunks1: Vec<RawChunk> = par::par_map(&idx1, threads, |&ai| {
             ground_action(
                 &domain.actions[ai],
                 &objects_of_type,
@@ -2016,12 +3194,18 @@ fn ground_v(
                 None,
                 gwall.as_ref(),
                 mcv_threshold,
+                cap,
             )
         });
+        if chunks1.iter().any(|c| c.capped)
+            || chunks1.iter().map(|c| c.ops.len() as u64).sum::<u64>() > cap
+        {
+            return None;
+        }
         let idx2: Vec<usize> = (0..n_actions)
             .filter(|&i| !gating_of[i].is_empty())
             .collect();
-        let chunks2: Vec<Vec<RawOp>> = if idx2.is_empty() {
+        let chunks2: Vec<RawChunk> = if idx2.is_empty() {
             Vec::new()
         } else {
             // The join universe: init plus every atom stratum 1 produced on a
@@ -2031,14 +3215,10 @@ fn ground_v(
                 .flat_map(|&i| gating_of[i].iter().map(|(p, _)| p))
                 .collect();
             let mut join_atoms = init_atom_set.clone();
-            for ops in &chunks1 {
-                for op in ops {
-                    for (p, a) in op
-                        .eff
-                        .add
-                        .iter()
-                        .chain(op.eff.cond.iter().flat_map(|ce| ce.add.iter()))
-                    {
+            for chunk in &chunks1 {
+                for op in &chunk.ops {
+                    for id in op.add().iter().copied().chain(op.cond.adds()) {
+                        let (p, a) = &chunk.atoms[id as usize];
                         if gating_preds.contains(p) {
                             join_atoms.insert((p.clone(), a.clone()));
                         }
@@ -2058,19 +3238,63 @@ fn ground_v(
                     None,
                     gwall.as_ref(),
                     mcv_threshold,
+                    cap,
                 )
             })
         };
+        if chunks2.iter().any(|c| c.capped) {
+            return None;
+        }
         // Splice both strata back in original action order — the raw-op sequence
         // (and every downstream tie-break) is ordered exactly as unstratified.
-        let mut raw_chunks: Vec<Vec<RawOp>> = (0..n_actions).map(|_| Vec::new()).collect();
+        let mut raw_chunks: Vec<RawChunk> = (0..n_actions).map(|_| RawChunk::default()).collect();
         for (&ai, ops) in idx1.iter().zip(chunks1) {
             raw_chunks[ai] = ops;
         }
         for (&ai, ops) in idx2.iter().zip(chunks2) {
             raw_chunks[ai] = ops;
         }
-        raw_chunks.into_iter().flatten().collect()
+        // A tripped wall hands back nothing (0.31 cut): the splice below
+        // moves every op the enumeration emitted, and on a task grounded
+        // far past the box's memory that move alone ran half a minute past
+        // the wall the workers had already seen -- for output the check
+        // just below discards whole.
+        if gwall.as_ref().is_some_and(|g| g.tripped()) {
+            Some(Vec::new())
+        } else {
+            let mut all = Vec::with_capacity(raw_chunks.iter().map(|c| c.ops.len()).sum());
+            for RawChunk { ops, atoms, .. } in raw_chunks {
+                let tab = tabs.len() as u32;
+                all.extend(ops.into_iter().map(|mut op| {
+                    op.tab = tab;
+                    op
+                }));
+                tabs.push(atoms);
+            }
+            Some(all)
+        }
+    };
+    let route_dbg = |what: &str| {
+        if std::env::var("FF_GROUND_DEBUG").is_ok() || std::env::var("FF_WALL_DEBUG").is_ok() {
+            eprintln!("ground route: {what}");
+        }
+    };
+    let raws: Vec<RawOp> = match (fixpoint_raws, overflow_cap) {
+        (Some(r), _) => r,
+        (None, None) => run_plain(u64::MAX, &mut tabs).unwrap_or_default(),
+        (None, Some(n)) => match run_plain(n, &mut tabs) {
+            Some(r) => r,
+            None => {
+                tabs.clear();
+                let r = run_fixpoint(&mut tabs, std::env::var("FF_NO_ROUTE_ORDER").is_err());
+                route_dbg(&format!(
+                    "fixpoint, on overflow (the plain enumeration passed {n} candidates; \
+                     the reached-restricted one kept {})",
+                    r.len()
+                ));
+                r
+            }
+        },
     };
     // A tripped wall discards the partial Phase B output WHOLESALE:
     // the abort point depends on scheduling, and a task shaped by it
@@ -2126,6 +3350,7 @@ fn ground_v(
         }
         phase_stop(phase)
     };
+    raw_bytes_debug(&raws, &tabs);
     let n_easy = raws.iter().filter(|r| !r.multi).count();
     let n_hard = raws.iter().filter(|r| r.multi).count();
 
@@ -2146,9 +3371,11 @@ fn ground_v(
             }
         }
         let mut reads = Vec::new();
-        let pre_pos: Vec<u32> = r.pos.iter().map(|k| intern.fact(k)).collect();
-        let add: Vec<u32> = r.eff.add.iter().map(|k| intern.fact(k)).collect();
-        let del: Vec<u32> = r.eff.del.iter().map(|k| intern.fact(k)).collect();
+        let tab = &tabs[r.tab as usize];
+        let at = |k: &u32| &tab[*k as usize];
+        let pre_pos: Vec<u32> = r.pos().iter().map(|k| intern.fact(at(k))).collect();
+        let add: Vec<u32> = r.add().iter().map(|k| intern.fact(at(k))).collect();
+        let del: Vec<u32> = r.del().iter().map(|k| intern.fact(at(k))).collect();
         let mut pre_num = Vec::new();
         for (op, l, rr) in &r.num_pre {
             let lhs = intern.resolve_expr(l, &mut reads);
@@ -2156,7 +3383,7 @@ fn ground_v(
             pre_num.push(NumPre { op: *op, lhs, rhs });
         }
         let mut num_eff = Vec::new();
-        for (op, fname, fargs, val) in &r.eff.num {
+        for (op, fname, fargs, val) in &r.num {
             let target = intern.fluent(fname, fargs);
             if *op != AssignOp::Assign {
                 reads.push(target);
@@ -2173,20 +3400,29 @@ fn ground_v(
         // not make the operator illegal.
         let mut cond = Vec::new();
         let mut cond_atoms = Vec::new();
-        for rc in &r.eff.cond {
-            let (ce, atoms) = intern_cond(&mut intern, rc);
+        for i in 0..r.cond.len() {
+            let v = r.cond.row(i);
+            let (ce, atoms) = intern_cond_parts(
+                &mut intern,
+                v.cond_pos.iter().map(at),
+                v.cond_neg.iter().map(at),
+                v.cond_num,
+                v.add.iter().map(at),
+                v.del.iter().map(at),
+                v.num,
+            );
             cond.push(ce);
             cond_atoms.push(atoms);
         }
         mids.push(MidOp {
             display: r.display.clone(),
             pre_pos,
-            neg: r.neg.clone(),
+            neg: r.neg().iter().map(|k| at(k).clone()).collect(),
             pre_num,
             add,
             del,
-            add_atoms: r.eff.add.clone(),
-            del_atoms: r.eff.del.clone(),
+            add_atoms: r.add().iter().map(|k| at(k).clone()).collect(),
+            del_atoms: r.del().iter().map(|k| at(k).clone()).collect(),
             num_eff,
             reads,
             cond,
@@ -2195,6 +3431,7 @@ fn ground_v(
         });
     }
     drop(raws);
+    drop(tabs);
 
     if let Some(stop) = phase_wall("interning") {
         return stop;
@@ -2214,6 +3451,23 @@ fn ground_v(
         num: vec![],
         cond: vec![],
     };
+    // UNDER THE WALL (0.31 cut), the goal expansion's own discipline: a
+    // monitor whose condition DNF-multiplies ballooned here with no check at
+    // all -- storage-preferences-complex i19 was still inside `and_merge` at
+    // 240 s of a 60 s wall. Armed only where this grounding has a wall or a
+    // budget to answer to (`gwall`); a grounding that must finish whatever it
+    // costs (the validator's) is untouched.
+    let monitors_walled = gwall.is_some() && !domain.monitors.is_empty();
+    if monitors_walled {
+        DNF_WALL.with(|w| {
+            *w.borrow_mut() = DnfWall {
+                armed: true,
+                hit: false,
+                produced: 0,
+                budget_bytes: crate::search::rlimit_budget(),
+            }
+        });
+    }
     for e in &domain.monitors {
         // No static resolution here (None): the constraint fixtures pin the
         // 0.7/0.8 shared-block shapes, and monitor conditions are TRAJ-fact
@@ -2226,6 +3480,36 @@ fn ground_v(
             &mut shared_reff,
             None,
         );
+        if monitors_walled && DNF_WALL.with(|w| w.borrow().hit) {
+            break;
+        }
+    }
+    if monitors_walled {
+        let hit = DNF_WALL.with(|w| {
+            let hit = w.borrow().hit;
+            *w.borrow_mut() = DnfWall {
+                armed: false,
+                hit: false,
+                produced: 0,
+                budget_bytes: usize::MAX,
+            };
+            hit
+        });
+        if hit {
+            if std::env::var("FF_WALL_DEBUG").is_ok() {
+                eprintln!(
+                    "wall: grounding stopped in the monitor block's DNF (no task, no verdict)"
+                );
+            }
+            return Outcome::WallExhausted(format!(
+                "the trajectory monitors' DNF expansion ({} monitor effects) exceeded the \
+                 declared budget{}: no task grounded, no verdict",
+                domain.monitors.len(),
+                crate::search::call_budget_label()
+                    .map(|why| format!(" ({why})"))
+                    .unwrap_or_default()
+            ));
+        }
     }
     debug_assert!(
         shared_reff.num.is_empty(),
@@ -2468,8 +3752,17 @@ fn ground_v(
             neg_atoms.insert(a.clone());
         }
     }
+    // In SORTED order (0.32 Lane G). This walked the `HashSet` itself, whose
+    // order is a fresh random draw every process: the complementary facts
+    // were numbered differently on every run, so one binary grounded one
+    // problem into a different task each time (caldera 1: three runs, three
+    // fingerprints under `FF_GROUND_DEBUG`). Every id-order tie-break in
+    // search inherited the draw. Sorted is one of the orders it could
+    // already take, and the only one that is the same twice.
+    let mut neg_sorted: Vec<&(Sym, Vec<Sym>)> = neg_atoms.iter().collect();
+    neg_sorted.sort_unstable();
     let mut neg_fact: HashMap<(Sym, Vec<Sym>), u32> = HashMap::new();
-    for a in &neg_atoms {
+    for a in neg_sorted {
         let id = intern.fact_names.len() as u32;
         let disp = if a.1.is_empty() {
             format!("(NOT ({}))", a.0)
@@ -2499,18 +3792,27 @@ fn ground_v(
         }
         let mut add = m.add.clone();
         let mut del = m.del.clone();
-        // Complementary (NOT p) maintenance via blind toggles, matching
-        // Metric-FF's negative-precondition compilation: every add of p deletes
-        // (NOT p) and every del of p adds (NOT p), resolved per-fact add-wins.
-        // (This faithfully reproduces FF's behaviour — including the inconsistent
-        // p AND (NOT p) state an action that both adds and deletes p can yield —
-        // verified against the C oracle.)
+        // Complementary (NOT p) maintenance: every add of p deletes (NOT p)
+        // and every del of p adds (NOT p) -- EXCEPT where the same effect
+        // also adds p. PDDL applies deletes first, so an effect that both
+        // deletes and adds p leaves p true, and (NOT p) must not be asserted
+        // beside it. Until the 0.31 cut these were Metric-FF's blind toggles,
+        // which leave p AND (NOT p) true after such an action (verified
+        // against the C oracle, and wrong: tidybot's `base-cart-*` on
+        // `base-obstacle`, where a plan walked through the contradiction and
+        // VAL rejected it). The same-scope case is resolved here, statically;
+        // a delete and an add that meet from DIFFERENT scopes (the op's own
+        // effect against a firing conditional one, or two conditional ones)
+        // is resolved in `PackedTask::apply`, which knows what fired.
         for a in &m.add_atoms {
             if let Some(&c) = neg_fact.get(a) {
                 del.push(c);
             }
         }
         for a in &m.del_atoms {
+            if m.add_atoms.contains(a) {
+                continue;
+            }
             if let Some(&c) = neg_fact.get(a) {
                 add.push(c);
             }
@@ -2524,6 +3826,9 @@ fn ground_v(
                 }
             }
             for a in del_atoms {
+                if add_atoms.contains(a) {
+                    continue;
+                }
                 if let Some(&c) = neg_fact.get(a) {
                     ce.add.push(c);
                 }
@@ -2548,6 +3853,9 @@ fn ground_v(
             }
         }
         for a in del_atoms {
+            if add_atoms.contains(a) {
+                continue;
+            }
             if let Some(&c) = neg_fact.get(a) {
                 ce.add.push(c);
             }
@@ -3277,14 +4585,11 @@ fn ground_v(
                 add_buckets[remap(f) as usize].push(oi as u32);
             }
         }
-        if op.monitored {
-            // shared_cond was remapped above — its ids are already packed ids
-            for ce in &shared_cond {
-                for &f in &ce.add {
-                    add_buckets[f as usize].push(oi as u32);
-                }
-            }
-        }
+        // The shared monitor block's adds are NOT pushed per op (0.29 Lane
+        // 4): they are the same for every monitored op, so `shared_add` marks
+        // the facts and `monitored_ops` names the ops, and `achievers` merges
+        // the two -- the ops x monitors table this loop used to build was the
+        // storage-complex `mem-cap` class.
     }
     if let Some(stop) = phase_wall("packing the ops") {
         return stop;
@@ -3293,6 +4598,18 @@ fn ground_v(
     for bucket in add_buckets {
         add_by_fact.push_row(bucket);
     }
+    let mut shared_add = vec![false; n_facts_packed];
+    for ce in &shared_cond {
+        for &f in &ce.add {
+            shared_add[f as usize] = true;
+        }
+    }
+    let monitored_ops: Vec<u32> = monitored_v
+        .iter()
+        .enumerate()
+        .filter(|(_, &m)| m)
+        .map(|(oi, _)| oi as u32)
+        .collect();
     let mut neff_by_fluent = CsrBuilder::new();
     for bucket in neff_buckets {
         neff_by_fluent.push_row(bucket);
@@ -3374,7 +4691,7 @@ fn ground_v(
     let pre_pos = pre_pos.finish();
     let (succ_by_fact, succ_always) =
         crate::packed::build_succ(&pre_pos, n_facts_packed, n_reach_actions);
-    Outcome::Task(PackedTask {
+    let task = PackedTask {
         n_facts: n_facts_packed,
         words,
         n_ops: n_reach_actions,
@@ -3390,6 +4707,8 @@ fn ground_v(
         shared_cond: shared_cond.into(),
         monitored: monitored_v.into(),
         add_by_fact: add_by_fact.finish(),
+        shared_add: shared_add.into(),
+        monitored_ops: monitored_ops.into(),
         neff_by_fluent: neff_by_fluent.finish(),
         relevant_fluent,
         rel_fluents,
@@ -3410,6 +4729,7 @@ fn ground_v(
         // Same rule for the TRPG-lite tables (temporal.rs `trpg_info`,
         // 0.23 Phase 4 probe 2) — a temporal solve-time overlay.
         trpg: None,
+        comp_facts: crate::packed::comp_facts_of(&fact_names_packed, words),
         fact_names: fact_names_packed.into(),
         fluent_names: fluent_names.into(),
         static_fluents: static_fluents.into(),
@@ -3418,11 +4738,147 @@ fn ground_v(
         n_reach_facts,
         n_reach_actions,
         n_relevant_fluents,
-    })
+    };
+    task_fingerprint_debug(&task);
+    Outcome::Task(task)
+}
+
+/// THE GROUNDED TASK'S FINGERPRINT (0.32 Lane G, `FF_GROUND_DEBUG=1`): one
+/// hash over everything search reads -- fact names in id order, op names in
+/// op order, every CSR column, the conditional rows, init, goal. Two builds
+/// that print the same line grounded the same task byte for byte; this is
+/// what a grounder change that claims "byte-identical" is held to
+/// (`benchmarks/ground-diff.py`). Never affects the grounding.
+fn task_fingerprint_debug(t: &PackedTask) {
+    if std::env::var("FF_GROUND_DEBUG").is_err() {
+        return;
+    }
+    use std::fmt::Write as _;
+    use std::hash::{Hash, Hasher};
+    // A fixed-key SipHash: the same bytes hash the same in every process.
+    #[allow(deprecated)]
+    struct H(std::hash::SipHasher);
+    impl std::fmt::Write for H {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            self.0.write(s.as_bytes());
+            Ok(())
+        }
+    }
+    #[allow(deprecated)]
+    let mut h = H(std::hash::SipHasher::new());
+    (t.n_facts, t.n_ops, t.words).hash(&mut h.0);
+    t.fact_names.hash(&mut h.0);
+    t.op_display.hash(&mut h.0);
+    for c in [
+        &t.pre_pos,
+        &t.add,
+        &t.del,
+        &t.add_by_fact,
+        &t.succ_by_fact,
+        &t.neff_by_fluent,
+    ] {
+        c.flat.hash(&mut h.0);
+        c.off.hash(&mut h.0);
+    }
+    t.succ_always.hash(&mut h.0);
+    t.pre_num.off.hash(&mut h.0);
+    t.num_eff.off.hash(&mut h.0);
+    t.cond.off.hash(&mut h.0);
+    t.monitored.hash(&mut h.0);
+    t.init_bits.hash(&mut h.0);
+    t.goal_pos.hash(&mut h.0);
+    t.fluent_names.hash(&mut h.0);
+    t.relevant_fluent.hash(&mut h.0);
+    let _ = write!(
+        h,
+        "{:?}{:?}{:?}{:?}{:?}{:?}{:?}",
+        t.pre_num.flat, t.num_eff.flat, t.cond.flat, t.shared_cond, t.goal_num, t.fv0, t.fdef0
+    );
+    eprintln!(
+        "ground task: {} ops, {} facts, {} conditional-effect rows, fingerprint {:016x}",
+        t.n_ops,
+        t.n_facts,
+        t.cond.flat.len(),
+        h.0.finish()
+    );
+    // `FF_GROUND_DEBUG=ops`: the op stream and the fact table, in order --
+    // what two fingerprints that differ are diffed on.
+    if std::env::var("FF_GROUND_DEBUG").is_ok_and(|v| v == "ops") {
+        for (i, d) in t.op_display.iter().enumerate() {
+            eprintln!("ground op {i}: {d}");
+        }
+        for (i, f) in t.fact_names.iter().enumerate() {
+            eprintln!("ground fact {i}: {f}");
+        }
+        for (i, f) in t.fluent_names.iter().enumerate() {
+            eprintln!("ground fluent {i}: {f}");
+        }
+        for i in 0..t.n_ops {
+            let (np, ne) = (t.pre_num.slice(i), t.num_eff.slice(i));
+            if !np.is_empty() || !ne.is_empty() {
+                eprintln!("ground op {i} num: {np:?} / {ne:?}");
+            }
+        }
+    }
+    // `FF_GROUND_DEBUG=exit`: the process ends here, at its first grounded
+    // task -- a differential over a corpus pays for grounding only.
+    if std::env::var("FF_GROUND_DEBUG").is_ok_and(|v| v == "exit") {
+        std::process::exit(0);
+    }
 }
 
 // re-export for the heuristic/search modules
 pub use crate::packed::PackedTask as Task;
 pub fn initial_state(t: &PackedTask) -> State {
     t.initial()
+}
+
+#[cfg(test)]
+mod sort_survivors_tests {
+    use super::*;
+
+    /// The walled merge sort returns exactly `sort_unstable`'s order, on a
+    /// set large enough to take the merge path several passes deep.
+    #[test]
+    fn the_walled_sort_is_the_plain_sort() {
+        // Distinct tuples (as bindings are), in a scrambled order: a
+        // multiplicative walk over a prime modulus visits each residue once.
+        const N: u64 = 100_003;
+        let mut v: Vec<Vec<u32>> = (1..N)
+            .map(|i| {
+                let x = i * 48_271 % N;
+                vec![(x % 97) as u32, (x / 97) as u32, (x % 7) as u32]
+            })
+            .collect();
+        let mut want = v.clone();
+        want.sort_unstable();
+        let mut tick = WallTick {
+            wall: None,
+            n: 0,
+            cap: u64::MAX,
+            capped: false,
+        };
+        assert!(sort_survivors(&mut v, &mut tick));
+        assert_eq!(v, want);
+    }
+
+    /// A tripped wall stops it: `false`, and the tuples are not handed back.
+    #[test]
+    fn a_tripped_wall_stops_the_sort() {
+        let wall = GroundWall {
+            deadline: None,
+            cancel: None,
+            tripped: std::sync::atomic::AtomicBool::new(true),
+            mem: crate::mem::MemWall::unarmed(),
+            mem_tripped: std::sync::atomic::AtomicBool::new(false),
+        };
+        let mut v: Vec<Vec<u32>> = (0..40_000u32).rev().map(|i| vec![i]).collect();
+        let mut tick = WallTick {
+            wall: Some(&wall),
+            n: 0,
+            cap: u64::MAX,
+            capped: false,
+        };
+        assert!(!sort_survivors(&mut v, &mut tick));
+    }
 }

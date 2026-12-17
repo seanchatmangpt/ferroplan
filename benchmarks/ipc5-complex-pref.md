@@ -4,10 +4,10 @@ timeout 60s/instance, jobs 2, mode auto. Plans externally validated with VAL. ST
 
 | variant | coverage | summed cost | solve time | val |
 |---|---|---|---|---|
-| ipc-2006/pathways-preferences-complex | 6/30 | 95 | 277.4s | 6/6 |
-| ipc-2006/pipesworld-preferences-complex | 2/18 | 78 | 10.6s | 2/2 |
-| ipc-2006/storage-preferences-complex | 1/20 | 6 | 0.8s | 1/1 |
-| ipc-2006/tpp-preferences-complex | 0/20 | 0 | 0.0s | 0/0 |
-| ipc-2006/trucks-preferences-complex | 20/20 | 455 | 950.5s | 20/20 |
+| ipc-2006/pathways-preferences-complex | 30/30 | 1210 | 1675.0s | 30/30 |
+| ipc-2006/pipesworld-preferences-complex | 17/18 | 944 | 168.1s | 17/17 |
+| ipc-2006/storage-preferences-complex | 20/20 | 22994 | 293.6s | 5/5 |
+| ipc-2006/tpp-preferences-complex | 8/20 | 83 | 454.4s | 8/8 |
+| ipc-2006/trucks-preferences-complex | 20/20 | 459 | 946.6s | 20/20 |
 
-total coverage: **29/108**
+total coverage: **95/108**
