@@ -19,15 +19,10 @@ Real, verified state as of tonight's exploration (not assumed):
   consumer* tonight -- exactly the boundary ggen's own README draws
   ("ggen emits process evidence... conformance/discovery belongs to
   wasm4pm"), closed for real instead of just documented.
-- unibit: the user's real 156-file uncommitted WIP was imported (via `git
-  diff` + `git apply`, not `git stash`) into an isolated worktree,
-  `~/unibit-overnight-worktree` on branch `overnight/gemma-finish-
-  consolidation`, committed there as a real starting point. Every cycle,
-  `finish_unibit.py cycle` runs a real, general (not hand-authored) Gemma
-  build-fix loop against that worktree: real `cargo build --workspace` ->
-  real rustc error extraction -> Gemma proposes the fix (not this script) ->
-  applied for real -> rebuilt -> committed on progress. The user's live
-  `~/unibit` tree is never touched by this loop.
+- unibit: previously targeted `~/unibit-overnight-worktree`, which does not
+  currently exist on disk and conflicts with zero-worktree trunk-only doctrine.
+  The loop must fail closed (standing `BLOCKED`, exit non-zero) rather than
+  silently skipping missing repos or binaries.
 - dteam (dirty tree, depends on sibling ../unibit crates directly), mfw
   (workspace does not currently build -- missing external
   `/Users/sac/bcinr/...` sibling dependency -- and is mid-aggregation of
@@ -66,7 +61,7 @@ import json
 import subprocess
 import sys
 import time
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -93,26 +88,52 @@ def run(cmd: list[str], *, cwd: Path, timeout: int) -> dict[str, Any]:
         )
         return {
             "cmd": " ".join(cmd),
+            "ok": result.returncode == 0,
             "returncode": result.returncode,
             "stdout": result.stdout[-4000:],
             "stderr": result.stderr[-2000:],
             "timed_out": False,
         }
     except subprocess.TimeoutExpired:
-        return {"cmd": " ".join(cmd), "timed_out": True, "returncode": None, "stdout": "", "stderr": ""}
-    except FileNotFoundError as error:
-        return {"cmd": " ".join(cmd), "error": str(error), "returncode": None, "stdout": "", "stderr": ""}
+        return {
+            "cmd": " ".join(cmd),
+            "ok": False,
+            "timed_out": True,
+            "returncode": None,
+            "error": f"timed out after {timeout}s",
+            "stdout": "",
+            "stderr": "",
+        }
+    except OSError as error:
+        return {
+            "cmd": " ".join(cmd),
+            "ok": False,
+            "timed_out": False,
+            "error": str(error),
+            "returncode": None,
+            "stdout": "",
+            "stderr": "",
+        }
 
 
 def snapshot(name: str, path: Path) -> dict[str, Any]:
     if not path.exists():
-        return {"repo": name, "exists": False}
+        return {"repo": name, "exists": False, "dirty": None, "porcelain_ok": False}
+    git_status = run(["git", "status", "--short"], cwd=path, timeout=30)
+    git_log = run(["git", "log", "-1", "--oneline"], cwd=path, timeout=15)
+    porcelain = run(["git", "status", "--porcelain"], cwd=path, timeout=30)
+    porcelain_ok = bool(porcelain.get("ok"))
+    dirty: bool | None = (
+        bool(porcelain.get("stdout", "").strip()) if porcelain_ok else None
+    )
     return {
         "repo": name,
         "exists": True,
-        "git_status": run(["git", "status", "--short"], cwd=path, timeout=30),
-        "git_log": run(["git", "log", "-1", "--oneline"], cwd=path, timeout=15),
-        "dirty": bool(run(["git", "status", "--porcelain"], cwd=path, timeout=30).get("stdout", "").strip()),
+        "git_status": git_status,
+        "git_log": git_log,
+        "git_porcelain": _truncate(porcelain),
+        "porcelain_ok": porcelain_ok,
+        "dirty": dirty,
     }
 
 
@@ -130,9 +151,13 @@ def produce_ferroplan(path: Path, cycle_dir: Path) -> dict[str, Any]:
         ],
         cwd=path, timeout=240,
     )
-    (cycle_dir / "planner_benchmark_output.json").write_text(result.get("stdout", ""))
+    ok = bool(result.get("ok"))
+    if ok:
+        (cycle_dir / "planner_benchmark_output.json").write_text(result.get("stdout", ""))
     return {
         "action": "planner_benchmark.py run --sample-size 3 (real VAL-scored solve)",
+        "ok": ok,
+        "standing": "UNKNOWN" if ok else "BUILD_BROKEN",
         "ocel_log": str(ocel_path),
         "result_summary": _truncate(result),
     }
@@ -140,22 +165,41 @@ def produce_ferroplan(path: Path, cycle_dir: Path) -> dict[str, Any]:
 
 def produce_ggen(path: Path, cycle_dir: Path) -> dict[str, Any]:
     bin_path = path / "crates" / "ggen-architecture" / "target" / "debug" / "ggen-architecture"
+    if not bin_path.exists():
+        return {
+            "action": "ggen-architecture self-play doctor",
+            "ok": False,
+            "standing": "BLOCKED",
+            "error": f"binary not found: {bin_path}",
+        }
     result = run([str(bin_path), "self-play", "doctor", "--json"], cwd=path, timeout=60)
-    (cycle_dir / "self_play_doctor.json").write_text(result.get("stdout", ""))
-    return {"action": "ggen-architecture self-play doctor", "result_summary": _truncate(result)}
+    ok = bool(result.get("ok"))
+    if ok:
+        (cycle_dir / "self_play_doctor.json").write_text(result.get("stdout", ""))
+    return {
+        "action": "ggen-architecture self-play doctor",
+        "ok": ok,
+        "standing": "UNKNOWN" if ok else "BUILD_BROKEN",
+        "result_summary": _truncate(result),
+    }
 
 
 def finish_unibit(cycle_dir: Path) -> dict[str, Any]:
     """Let Gemma actually diagnose and fix unibit's build for real, one
-    bounded cycle at a time -- see finish_unibit.py's own module docstring.
-    Runs entirely inside the isolated overnight worktree; never touches the
-    user's live ~/unibit tree."""
+    bounded cycle at a time -- see finish_unibit.py's own module docstring."""
     result = run(
         [sys.executable, str(SCRIPTS_DIR / "finish_unibit.py"), "cycle", "--max-attempts", "2"],
         cwd=SCRIPTS_DIR, timeout=450,
     )
-    (cycle_dir / "finish_unibit.json").write_text(result.get("stdout", ""))
-    return {"action": "finish_unibit.py cycle --max-attempts 2", "result_summary": _truncate(result)}
+    ok = bool(result.get("ok"))
+    if ok:
+        (cycle_dir / "finish_unibit.json").write_text(result.get("stdout", ""))
+    return {
+        "action": "finish_unibit.py cycle --max-attempts 2",
+        "ok": ok,
+        "standing": "UNKNOWN" if ok else "BUILD_BROKEN",
+        "result_summary": _truncate(result),
+    }
 
 
 def consume_wasm4pm(cycle_dir: Path) -> dict[str, Any]:
@@ -164,16 +208,59 @@ def consume_wasm4pm(cycle_dir: Path) -> dict[str, Any]:
     with wasm4pm's real `wpm mining discover --algo ocdfg` -- genuine
     self-observability over the agent loop's own operational history."""
     if not WPM_BIN.exists():
-        return {"action": "wpm mining discover", "skipped": "wpm binary not built (cargo build -p wasm4pm-cli)"}
+        return {
+            "action": "wpm mining discover",
+            "ok": False,
+            "standing": "BLOCKED",
+            "error": f"wpm binary not built at {WPM_BIN} (cargo build -p wasm4pm-cli)",
+            "discoveries": [],
+        }
+    if not OCEL_LOG_DIR.exists():
+        return {
+            "action": "wpm mining discover",
+            "ok": False,
+            "standing": "BLOCKED",
+            "error": f"OCEL log directory missing: {OCEL_LOG_DIR}",
+            "discoveries": [],
+        }
 
-    logs = sorted(OCEL_LOG_DIR.glob("*.ocel.json")) if OCEL_LOG_DIR.exists() else []
+    logs = sorted(OCEL_LOG_DIR.glob("*.ocel.json"))
+    if not logs:
+        return {
+            "action": "wpm mining discover",
+            "ok": False,
+            "standing": "BLOCKED",
+            "error": f"no *.ocel.json logs found in {OCEL_LOG_DIR}",
+            "logs_analyzed": 0,
+            "failed_logs": [],
+            "discoveries": [],
+        }
     discoveries = []
+    failed_logs = []
     for log_path in logs:
         result = run([str(WPM_BIN), "mining", "discover", str(log_path), "--algo", "ocdfg"], cwd=OCEL_LOG_DIR, timeout=30)
-        discoveries.append({"log": log_path.name, "dfg": result.get("stdout", "").strip()})
+        entry_ok = bool(result.get("ok"))
+        if not entry_ok:
+            failed_logs.append(log_path.name)
+        discoveries.append({
+            "log": log_path.name,
+            "ok": entry_ok,
+            "returncode": result.get("returncode"),
+            "timed_out": result.get("timed_out", False),
+            "error": result.get("error"),
+            "dfg": result.get("stdout", "").strip() if entry_ok else "",
+        })
 
     (cycle_dir / "discovered_dfgs.json").write_text(json.dumps(discoveries, indent=2))
-    return {"action": "wpm mining discover --algo ocdfg", "logs_analyzed": len(logs), "discoveries": discoveries}
+    overall_ok = bool(logs) and not failed_logs
+    return {
+        "action": "wpm mining discover --algo ocdfg",
+        "ok": overall_ok,
+        "standing": "UNKNOWN" if overall_ok else "BUILD_BROKEN",
+        "logs_analyzed": len(logs),
+        "failed_logs": failed_logs,
+        "discoveries": discoveries,
+    }
 
 
 def _check_quality_regression(ocel_path: Path) -> str | None:
@@ -183,22 +270,48 @@ def _check_quality_regression(ocel_path: Path) -> str | None:
     is the first place anything reads those flags and acts on them, rather
     than leaving them to sit unread in a log file."""
     if not ocel_path.exists():
-        return None
+        return f"ANDON: expected OCEL log missing: {ocel_path}"
     try:
         data = json.loads(ocel_path.read_text())
-    except (json.JSONDecodeError, OSError):
-        return None
+    except (json.JSONDecodeError, OSError) as error:
+        return f"ANDON: failed to read/parse OCEL log {ocel_path.name}: {error}"
 
-    for event in data.get("events", []):
+    if not isinstance(data, dict):
+        return f"ANDON: OCEL log {ocel_path.name} root is not a JSON object"
+    events = data.get("events")
+    if not isinstance(events, list):
+        return f"ANDON: OCEL log {ocel_path.name} missing or non-list 'events' field"
+
+    trial_count = 0
+    for event in events:
+        if not isinstance(event, dict):
+            return f"ANDON: OCEL log {ocel_path.name} contains non-object event entry"
         if event.get("type") != "trial":
             continue
-        attrs = {a["name"]: a["value"] for a in event.get("attributes", [])}
-        if attrs.get("outcome") == "solved" and attrs.get("determinism_verified") is False:
-            return (
-                f"ANDON: planner_benchmark trial in {ocel_path.name} reported solved=true "
-                "but determinism_verified=false -- ferroplan's own solve is non-deterministic "
-                "on a real problem, halting the loop instead of averaging it away"
-            )
+        trial_count += 1
+        raw_attrs = event.get("attributes", [])
+        if not isinstance(raw_attrs, list):
+            return f"ANDON: OCEL log {ocel_path.name} trial event has non-list attributes"
+        attrs: dict[str, Any] = {}
+        for attr in raw_attrs:
+            if not isinstance(attr, dict) or "name" not in attr or "value" not in attr:
+                return f"ANDON: OCEL log {ocel_path.name} trial event has malformed attribute entry"
+            attrs[attr["name"]] = attr["value"]
+        if attrs.get("outcome") == "solved":
+            if attrs.get("determinism_verified") is not True:
+                return (
+                    f"ANDON: planner_benchmark trial in {ocel_path.name} reported outcome=solved "
+                    f"with determinism_verified={attrs.get('determinism_verified')!r} -- "
+                    "halting the loop instead of accepting unverified/non-deterministic output"
+                )
+            if attrs.get("val_valid") is not True:
+                return (
+                    f"ANDON: planner_benchmark trial in {ocel_path.name} reported outcome=solved "
+                    f"with val_valid={attrs.get('val_valid')!r} -- "
+                    "halting the loop instead of accepting a VAL-invalid or unvalidated plan"
+                )
+    if trial_count == 0:
+        return f"ANDON: OCEL log {ocel_path.name} contains zero 'trial' events"
     return None
 
 
@@ -212,51 +325,119 @@ def consume_pm4py(cycle_dir: Path, wasm4pm_discoveries: list[dict[str, Any]]) ->
     containment of pm4py's own "src->dst" pairs in wasm4pm's raw DFG text
     output -- an honest, approximate check (wasm4pm's own output format is
     not a stable structured contract here), not a formal graph diff."""
-    logs = sorted(OCEL_LOG_DIR.glob("*.ocel.json")) if OCEL_LOG_DIR.exists() else []
-    wasm4pm_by_log = {entry["log"]: entry.get("dfg", "") for entry in wasm4pm_discoveries}
+    if not OCEL_LOG_DIR.exists():
+        return {
+            "action": "conformance_check.py (pm4py, real discovery + conformance)",
+            "ok": False,
+            "standing": "BLOCKED",
+            "error": f"OCEL log directory missing: {OCEL_LOG_DIR}",
+            "results": [],
+        }
+
+    logs = sorted(OCEL_LOG_DIR.glob("*.ocel.json"))
+    if not logs:
+        return {
+            "action": "conformance_check.py (pm4py, real discovery + conformance)",
+            "ok": False,
+            "standing": "BLOCKED",
+            "error": f"no *.ocel.json logs found in {OCEL_LOG_DIR}",
+            "logs_analyzed": 0,
+            "failed_logs": [],
+            "results": [],
+        }
+    wasm4pm_by_log = {
+        entry["log"]: entry.get("dfg", "")
+        for entry in wasm4pm_discoveries
+        if entry.get("ok")
+    }
 
     results = []
+    failed_logs = []
     for log_path in logs:
         result = run(
             [sys.executable, str(SCRIPTS_DIR / "conformance_check.py"), "check", str(log_path)],
             cwd=SCRIPTS_DIR, timeout=60,
         )
+        if not result.get("ok"):
+            failed_logs.append(log_path.name)
+            results.append({
+                "log": log_path.name,
+                "ok": False,
+                "returncode": result.get("returncode"),
+                "timed_out": result.get("timed_out", False),
+                "error": result.get("error") or "conformance_check.py exited non-zero",
+                "stderr": (result.get("stderr") or "")[-500:],
+                "dfg_agreement": None,
+            })
+            continue
         try:
-            conformance = json.loads(result.get("stdout") or "{}")
+            conformance = json.loads(result.get("stdout") or "")
         except json.JSONDecodeError:
-            conformance = {"error": "conformance_check.py did not return valid JSON", "stderr": result.get("stderr", "")[-500:]}
+            failed_logs.append(log_path.name)
+            results.append({
+                "log": log_path.name,
+                "ok": False,
+                "error": "conformance_check.py did not return valid JSON",
+                "stderr": (result.get("stderr") or "")[-500:],
+                "dfg_agreement": None,
+            })
+            continue
+        if not isinstance(conformance, dict):
+            failed_logs.append(log_path.name)
+            results.append({
+                "log": log_path.name,
+                "ok": False,
+                "error": "conformance_check.py returned non-object JSON",
+                "dfg_agreement": None,
+            })
+            continue
 
         pairs = [
             pair
             for edges in conformance.get("directly_follows_by_object_type", {}).values()
             for pair in edges
         ]
-        wasm4pm_text = wasm4pm_by_log.get(log_path.name, "")
-        dfg_agreement = all(pair.replace("->", " ").lower() in wasm4pm_text.lower() for pair in pairs) if pairs else None
+        wasm4pm_text = wasm4pm_by_log.get(log_path.name)
+        dfg_agreement = (
+            all(pair.replace("->", " ").lower() in wasm4pm_text.lower() for pair in pairs)
+            if (pairs and wasm4pm_text is not None)
+            else None
+        )
 
         results.append({
             "log": log_path.name,
+            "ok": True,
             "fitness": conformance.get("conformance_diagnostics", {}).get("fitness"),
             "directly_follows_pairs": pairs,
             "dfg_agreement": dfg_agreement,
         })
 
     (cycle_dir / "pm4py_conformance.json").write_text(json.dumps(results, indent=2))
-    return {"action": "conformance_check.py (pm4py, real discovery + conformance)", "logs_analyzed": len(logs), "results": results}
+    overall_ok = bool(logs) and not failed_logs
+    return {
+        "action": "conformance_check.py (pm4py, real discovery + conformance)",
+        "ok": overall_ok,
+        "standing": "UNKNOWN" if overall_ok else "BUILD_BROKEN",
+        "logs_analyzed": len(logs),
+        "failed_logs": failed_logs,
+        "results": results,
+    }
 
 
 def _truncate(result: dict[str, Any]) -> dict[str, Any]:
     return {
+        "ok": bool(result.get("ok")),
         "returncode": result.get("returncode"),
         "timed_out": result.get("timed_out", False),
         "error": result.get("error"),
         "stdout_tail": (result.get("stdout") or "")[-800:],
+        "stderr_tail": (result.get("stderr") or "")[-500:],
     }
 
 
 def run_cycle(cycle_number: int) -> dict[str, Any]:
-    timestamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-    cycle: dict[str, Any] = {"cycle": cycle_number, "timestamp": timestamp, "repos": {}}
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    cycle: dict[str, Any] = {"cycle": cycle_number, "timestamp": timestamp, "repos": {}, "failures": []}
 
     for name, config in REPOS.items():
         entry: dict[str, Any] = {"snapshot": snapshot(name, config["path"])}
@@ -266,60 +447,130 @@ def run_cycle(cycle_number: int) -> dict[str, Any]:
         cycle_dir.mkdir(parents=True, exist_ok=True)
 
         if not exists:
-            entry["generative"] = {"action": "skipped", "reason": "repo missing"}
-        elif role == "produce" and entry["snapshot"].get("dirty"):
-            # Andon, not a skip: a produce-role repo that can't produce is a
-            # defect worth stopping the line for, not quietly cycling past.
+            reason = f"repo missing: {config['path']}"
+            entry["generative"] = {
+                "action": "blocked",
+                "ok": False,
+                "standing": "BLOCKED",
+                "reason": reason,
+            }
+            if role != "observe":
+                cycle["failures"].append(f"{name}: {reason}")
+        elif role == "produce" and entry["snapshot"].get("dirty") is not False:
+            # Andon, not a skip: a produce-role repo that is dirty or whose git
+            # status failed must stop the line loudly.
+            dirty_state = entry["snapshot"].get("dirty")
+            detail = (
+                "git status --porcelain failed (cannot prove clean tree)"
+                if dirty_state is None
+                else "its tree is dirty"
+            )
             message = (
-                f"ANDON: {name} is a produce-role repo but its tree is dirty -- "
+                f"ANDON: {name} is a produce-role repo but {detail} -- "
                 "halting the loop instead of silently skipping"
             )
-            entry["generative"] = {"action": "andon_stop", "reason": message}
+            entry["generative"] = {
+                "action": "andon_stop",
+                "ok": False,
+                "standing": "BLOCKED",
+                "reason": message,
+            }
+            cycle["failures"].append(f"{name}: {message}")
+            cycle["ok"] = False
+            cycle["standing"] = "BLOCKED"
             cycle["repos"][name] = entry
-            print(f"[overnight] {message}", flush=True)
+            print(f"[overnight] {message}", file=sys.stderr, flush=True)
             cycle_json_path = REPORT_DIR / f"cycle-{cycle_number:03d}.json"
             cycle_json_path.write_text(json.dumps(cycle, indent=2, default=str))
             sys.exit(1)
         elif role == "produce" and name == "ferroplan":
-            entry["generative"] = produce_ferroplan(config["path"], cycle_dir)
-            quality_message = _check_quality_regression(Path(entry["generative"].get("ocel_log", "")))
-            if quality_message:
-                entry["generative"]["andon"] = quality_message
-                cycle["repos"][name] = entry
-                print(f"[overnight] {quality_message}", flush=True)
-                cycle_json_path = REPORT_DIR / f"cycle-{cycle_number:03d}.json"
-                cycle_json_path.write_text(json.dumps(cycle, indent=2, default=str))
-                sys.exit(1)
+            res = produce_ferroplan(config["path"], cycle_dir)
+            entry["generative"] = res
+            if not res.get("ok"):
+                cycle["failures"].append(f"{name}: produce_ferroplan failed")
+            else:
+                quality_message = _check_quality_regression(Path(res.get("ocel_log", "")))
+                if quality_message:
+                    entry["generative"]["andon"] = quality_message
+                    entry["generative"]["ok"] = False
+                    entry["generative"]["standing"] = "BLOCKED"
+                    cycle["failures"].append(f"{name}: {quality_message}")
+                    cycle["ok"] = False
+                    cycle["standing"] = "BLOCKED"
+                    cycle["repos"][name] = entry
+                    print(f"[overnight] {quality_message}", file=sys.stderr, flush=True)
+                    cycle_json_path = REPORT_DIR / f"cycle-{cycle_number:03d}.json"
+                    cycle_json_path.write_text(json.dumps(cycle, indent=2, default=str))
+                    sys.exit(1)
         elif role == "produce" and name == "ggen":
-            entry["generative"] = produce_ggen(config["path"], cycle_dir)
+            res = produce_ggen(config["path"], cycle_dir)
+            entry["generative"] = res
+            if not res.get("ok"):
+                cycle["failures"].append(f"{name}: {res.get('error') or 'produce_ggen failed'}")
         elif role == "consume" and name == "wasm4pm":
-            entry["generative"] = consume_wasm4pm(cycle_dir)
-            entry["generative"]["pm4py"] = consume_pm4py(cycle_dir, entry["generative"].get("discoveries", []))
+            res = consume_wasm4pm(cycle_dir)
+            pm4py_res = consume_pm4py(cycle_dir, res.get("discoveries", []))
+            res["pm4py"] = pm4py_res
+            entry["generative"] = res
+            if not res.get("ok"):
+                cycle["failures"].append(f"{name}: {res.get('error') or 'consume_wasm4pm failed'}")
+            if not pm4py_res.get("ok"):
+                cycle["failures"].append(f"{name}: {pm4py_res.get('error') or 'consume_pm4py failed'}")
         elif role == "finish" and name == "unibit":
-            entry["generative"] = finish_unibit(cycle_dir)
+            res = finish_unibit(cycle_dir)
+            entry["generative"] = res
+            if not res.get("ok"):
+                cycle["failures"].append(f"{name}: finish_unibit failed")
         else:
-            entry["generative"] = {"action": "skipped", "reason": "observe-only role (see module docstring)"}
+            entry["generative"] = {
+                "action": "skipped",
+                "ok": True,
+                "standing": "UNKNOWN",
+                "reason": "observe-only role (see module docstring)",
+            }
         cycle["repos"][name] = entry
 
+    cycle["ok"] = len(cycle["failures"]) == 0
+    cycle["standing"] = "UNKNOWN" if cycle["ok"] else "BLOCKED"
     return cycle
 
 
 def render_markdown(cycle: dict[str, Any]) -> str:
-    lines = [f"# Overnight autonomics — cycle {cycle['cycle']} ({cycle['timestamp']})", ""]
+    lines = [
+        f"# Overnight autonomics — cycle {cycle['cycle']} ({cycle['timestamp']})",
+        f"- standing: `{cycle.get('standing', 'UNKNOWN')}`",
+        "",
+    ]
+    if cycle.get("failures"):
+        lines.append("## Failures")
+        for failure in cycle["failures"]:
+            lines.append(f"- {failure}")
+        lines.append("")
     for name, entry in cycle["repos"].items():
         snap = entry["snapshot"]
         lines.append(f"## {name}")
         if not snap.get("exists"):
-            lines.append("- repo not found on disk\n")
+            lines.append("- repo not found on disk")
+            gen = entry.get("generative", {})
+            if gen.get("standing"):
+                lines.append(f"- standing: `{gen['standing']}`")
+            if gen.get("reason"):
+                lines.append(f"- {gen['reason']}")
+            lines.append("")
             continue
-        dirty = "dirty" if snap.get("dirty") else "clean"
+        dirty_flag = snap.get("dirty")
+        dirty = "unknown (git status failed)" if dirty_flag is None else ("dirty" if dirty_flag else "clean")
         last_commit = snap.get("git_log", {}).get("stdout", "").strip()
         lines.append(f"- tree: **{dirty}**")
         lines.append(f"- last commit: `{last_commit}`")
         gen = entry.get("generative", {})
         lines.append(f"- generative action: `{gen.get('action')}`")
+        if gen.get("standing"):
+            lines.append(f"- standing: `{gen['standing']}`")
         if gen.get("reason"):
             lines.append(f"  - {gen['reason']}")
+        if gen.get("error"):
+            lines.append(f"  - error: {gen['error']}")
         if gen.get("result_summary"):
             summary = gen["result_summary"]
             lines.append(f"  - returncode={summary.get('returncode')} timed_out={summary.get('timed_out')}")
@@ -333,11 +584,17 @@ def main() -> None:
     parser.add_argument("--max-hours", type=float, default=8.0)
     parser.add_argument("--cycle-pause-seconds", type=int, default=120)
     args = parser.parse_args()
+    if args.max_cycles < 1:
+        parser.error("--max-cycles must be >= 1")
+    if args.max_hours <= 0:
+        parser.error("--max-hours must be > 0")
+    if args.cycle_pause_seconds < 0:
+        parser.error("--cycle-pause-seconds must be >= 0")
 
     REPORT_DIR.mkdir(parents=True, exist_ok=True)
     deadline = time.time() + args.max_hours * 3600
     summary_path = REPORT_DIR / "SUMMARY.md"
-    summary_lines = [f"# Overnight autonomics run — started {datetime.now(UTC).isoformat()}", ""]
+    summary_lines = [f"# Overnight autonomics run — started {datetime.now(timezone.utc).isoformat()}", ""]
     summary_path.write_text("\n".join(summary_lines))
 
     cycle_number = 0
@@ -354,6 +611,15 @@ def main() -> None:
 
         with summary_path.open("a") as handle:
             handle.write(f"\n---\n\n{cycle_md}")
+
+        if not cycle.get("ok"):
+            print(
+                f"[overnight] cycle {cycle_number} failed ({len(cycle.get('failures', []))} failure(s)); "
+                f"report: {REPORT_DIR / f'cycle-{cycle_number:03d}.md'}",
+                file=sys.stderr,
+                flush=True,
+            )
+            sys.exit(1)
 
         print(f"[overnight] cycle {cycle_number} done, report: {REPORT_DIR / f'cycle-{cycle_number:03d}.md'}", flush=True)
 
