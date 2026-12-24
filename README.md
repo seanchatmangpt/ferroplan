@@ -214,9 +214,11 @@ As a library dependency: `cargo add ferroplan` (see [Library](#library) below).
 The Python binding is built standalone with maturin from `crates/ferroplan-py/`
 (`pyproject.toml` there); it is excluded from the root workspace.
 
-The registry is ahead of this tree: crates.io lists `ferroplan-cli` at 0.31.0
-(`curl -s https://crates.io/api/v1/crates/ferroplan-cli`, probed 2026-12-08) while the workspace
-at this HEAD is 0.29.0 (`Cargo.toml`), so a registry install may not match the API described here.
+Crates.io listed `ferroplan-cli` at 0.31.0
+(`curl -s https://crates.io/api/v1/crates/ferroplan-cli`, probed 2026-12-08; not re-probed here),
+matching the workspace version in `Cargo.toml` (`0.31.0`) at HEAD (`b6b90db`); because this fork
+adds `ferroplan-hddl`, `ferroplan-sat`, and `ferroplan-runtime`, a registry install may still
+differ from the API described here.
 
 ## CLI (ff)
 
@@ -642,14 +644,15 @@ at your option (`Cargo.toml` `[workspace.package] license`).
 
 | field | value |
 |---|---|
-| as-of commit | `9cea4c1` (`git -C /Users/sac/ferroplan rev-parse HEAD` → 9cea4c1ce865da7fd6a59b261107de756f05cfda) |
+| as-of commit | `b6b90db` (`git -C /Users/sac/ferroplan rev-parse HEAD` → `b6b90db2f8747fb65f291e3b39525ed25d488aed`) |
 | branch | `main` |
-| primary language | Rust — `git ls-files '*.rs' \| xargs wc -l \| tail -1` → 173,764 lines (next: `.py` 24,012) |
-| active source lines | `.rs` 173,764 · `.py` 24,012 · `.sh` 3,256 · `.ex` 1,226 · `.js` 246 — each from `git ls-files '<ext>' \| xargs wc -l \| tail -1` (run 2026-12-08 on a clean tree, 460 `.rs` files at HEAD) |
-| markdown files | `git ls-files '*.md' \| wc -l` → 352 |
-| last commit | 2026-12-05T22:10:49-08:00 (`git log -1 --format=%cI`), "chore: preserve in-flight work (sweep 2026-12-05)" |
-| README last changed | 2026-10-09 (`git log -1 --format=%cI -- README.md`) |
-| status | **active** |
-| evidence | HEAD commit is dated 2026-12-05, three days before this README was restated (2026-12-08); the prior five commits span 2026-10-13 to 2026-11-16 (`git log -6 --format='%h %cI %s'`) |
-| deployed GitHub Pages site | not reachable — `curl -s -o /dev/null -w '%{http_code}' -L <url>` → 404 ("Site not found · GitHub Pages") for `https://seanchatmangpt.github.io/ferroplan/`, `/demo/index.html` and `/gui/index.html` (probed 2026-12-08 with a browser User-Agent; `https://github.com/seanchatmangpt/ferroplan` → 200 on the same probe). `.github/workflows/pages.yml` builds the mdBook plus `/demo/` (from `crates/ferroplan-wasm/web`) and `/gui/` (from `crates/ferroplan-bevy/web`) and deploys them with `actions/deploy-pages@v4`; the site that workflow produces was not up at probe time |
-| published release | crates.io lists `ferroplan-cli` with `max_version` 0.31.0 (`curl -s https://crates.io/api/v1/crates/ferroplan-cli` → 200, probed 2026-12-08) while the workspace at HEAD is 0.29.0 (`Cargo.toml`) and this README calls 0.29.0 a release candidate |
+| workspace version | `0.31.0` (`Cargo.toml` `[workspace.package] version`) |
+| primary language | Rust — `git ls-files '*.rs' \| xargs wc -l \| tail -1` → 191,930 lines (next: `.py` 27,719) |
+| active source lines | `.rs` 191,930 · `.py` 27,719 · `.sh` 4,771 · `.ex` 1,226 · `.js` 246 — each from `git ls-files '<ext>' \| xargs wc -l \| tail -1` (measured 2026-12-19 at HEAD `b6b90db`; 496 tracked `.rs` files; untracked `docs/outreach/` present) |
+| markdown files | `git ls-files '*.md' \| wc -l` → 368 |
+| last commit | 2026-12-17T13:26:38-08:00 (`git log -1 --format=%cI`), "docs(diataxis): add mechanically verified Diataxis documentation of all capabilities" |
+| README last changed | 2026-12-17 (`git log -1 --format=%cI -- README.md`; updated in the working tree on 2026-12-19) |
+| status | **active** (build/test execution not re-run in this documentation update) |
+| evidence | HEAD commit `b6b90db` is dated 2026-12-17; the six most recent commits span 2026-12-15 to 2026-12-17 (`git log -6 --format='%h %cI %s'`) |
+| deployed GitHub Pages site | not reachable at last probe — `curl -s -o /dev/null -w '%{http_code}' -L <url>` → 404 ("Site not found · GitHub Pages") for `https://seanchatmangpt.github.io/ferroplan/`, `/demo/index.html` and `/gui/index.html` (probed 2026-12-08 with a browser User-Agent; `https://github.com/seanchatmangpt/ferroplan` → 200 on the same probe; not re-probed 2026-12-19). `.github/workflows/pages.yml` builds the mdBook plus `/demo/` (from `crates/ferroplan-wasm/web`) and `/gui/` (from `crates/ferroplan-bevy/web`) and deploys them with `actions/deploy-pages@v4`; the site that workflow produces was not up at probe time |
+| published release | crates.io listed `ferroplan-cli` with `max_version` 0.31.0 (`curl -s https://crates.io/api/v1/crates/ferroplan-cli` → 200, probed 2026-12-08; not re-probed 2026-12-19), matching the workspace version `0.31.0` in `Cargo.toml` at HEAD `b6b90db` |

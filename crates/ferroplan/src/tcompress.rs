@@ -18,15 +18,21 @@
 //! boards record as unsolved, every one VAL-valid against the original
 //! task: `pipesworld-metric-time` 10 → 42 of 50 against SGPlan5's 30.
 //!
-//! What it does not do. It declines tasks with required concurrency
-//! ([`crate::sat::requires_concurrency`]), timed initial literals, or
-//! trajectory constraints -- a compressed action has no inside for an
-//! `always` to look at, and `within` needs the clock the classical search
-//! does not have. And it is a BOUNDED bet ([`WALL_FRAC`]): the compressed
-//! task can be as hard classically as the original was temporally
-//! (`rovers-metric-time`, `tpp-metric-time` -- the numeric-guidance residue
-//! recorded in docs/roadmap-0.28.md), and a rung that cannot solve must not
-//! take the ladder's wall with it.
+//! What it does not do. [`declines`] refuses when `FF_NO_TCOMPRESS` is set,
+//! there are no durative actions, the task has timed initial literals, an
+//! unconstrained duration, required concurrency
+//! ([`crate::sat::requires_concurrency`]), or `FF_TCONC` is active (the actor
+//! scheduler owns the layout). For trajectory constraints (0.32 Lane K, default
+//! on unless `FF_TCOMPRESS_TRAJ=0`), hard untimed constraints and
+//! `within` / `always-within` (via untimed shadows in [`relax_timed`]) ride the
+//! compressed task and are checked against the original block by
+//! [`crate::temporal::validate`]; [`declines`] refuses all trajectory
+//! constraints only when `FF_TCOMPRESS_TRAJ=0`, and always refuses soft
+//! trajectory constraints and `hold-during` / `hold-after`. And it is a
+//! BOUNDED bet ([`WALL_FRAC`]): the compressed task can be as hard classically
+//! as the original was temporally (`rovers-metric-time`, `tpp-metric-time` --
+//! the numeric-guidance residue recorded in docs/roadmap-0.28.md), and a rung
+//! that cannot solve must not take the ladder's wall with it.
 
 use crate::packed::{PackedTask, State};
 use crate::temporal::{TimedPlan, TimedStep, EPS};

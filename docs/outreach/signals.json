@@ -1,0 +1,290 @@
+{
+  "repo": "ferroplan",
+  "path": "/Users/sac/ferroplan",
+  "head": "b6b90db2f8747fb65f291e3b39525ed25d488aed",
+  "standing": "PARTIAL_ALIVE",
+  "stack": {
+    "primary_language": "Rust",
+    "edition": "2021",
+    "rust_version_msrv": "1.74",
+    "workspace_version": "0.31.0",
+    "license": "MIT OR Apache-2.0",
+    "rust_files": 496,
+    "workspace_members": [
+      "crates/ferroplan",
+      "crates/ferroplan-cli",
+      "crates/ferroplan-bevy",
+      "crates/ferroplan-wasm",
+      "crates/ferroplan-mcp",
+      "crates/ferroplan-sat",
+      "crates/ferroplan-hddl",
+      "crates/ferroplan-runtime"
+    ],
+    "excluded_standalone": [
+      "crates/ferroplan-py",
+      "crucible"
+    ],
+    "key_interfaces": [
+      "Rust library (ferroplan)",
+      "CLI binaries (ff, ferroplan-harvest, ferroplan-ppddl)",
+      "MCP stdio server (ferroplan-mcp, 42 tools via rmcp)",
+      "WASI linear-memory ABI (wasm32-wasip1, fp_call)",
+      "Browser WASM (wasm-bindgen)",
+      "Python binding (maturin/pyo3, standalone)",
+      "Bevy visualizer/editor GUI (ferroplan-bevy)",
+      "In-tree CDCL SAT solver (ferroplan-sat)"
+    ],
+    "ontology_specs": [
+      "ontology/ferroplan-wasm.ttl",
+      "ontology/ferroplan-ci.ttl",
+      "ontology/ferroplan-crates.ttl",
+      "ontology/ferroplan-host-contract.ttl"
+    ]
+  },
+  "signals": [
+    {
+      "id": "SIG-01",
+      "name": "PDDL3 Monitor Compilation With Independent Replay Verifier",
+      "category": "semantic_validation",
+      "standing": "PARTIAL_ALIVE",
+      "mechanism": "Compiles six untimed PDDL3 trajectory modal operators (always, sometime, at-most-once, sometime-after, sometime-before, at end) into monitor automata using a forced-terminal TRAJ-END action, and enforces timed within/always-within on temporal paths. Independently cross-checks plans in verify.rs by folding original (:constraints ...) semantics rather than compiled monitors, and rejects unsupported operators (hold-during, hold-after, timed operators on clockless classical domains) by name.",
+      "failure_class_addressed": "Silent dropping of trajectory constraints or circular self-validation of compiled automata.",
+      "buyer_hook": "For teams letting LLMs author operational rules, planners should refuse unsupported constraints by name and verify plans against original constraint definitions rather than internal encodings.",
+      "evidence_path": "crates/ferroplan/src/constraints.rs",
+      "secondary_evidence_paths": [
+        "crates/ferroplan/src/verify.rs"
+      ],
+      "limit": "IPC-5 constraints remain the weakest benchmark board (28/120 in STANDINGS.md; tpp-metric-time-constraints 0/30 prior to Lane K compression work), and hold-during/hold-after are rejected rather than enforced."
+    },
+    {
+      "id": "SIG-02",
+      "name": "Independent FOND Policy Validator",
+      "category": "policy_verification",
+      "standing": "PARTIAL_ALIVE",
+      "mechanism": "Validates nondeterministic policies over PlanningProblem/UniversalPlan without sharing fixpoint code with the synthesizer. Reconstructs the selected-action graph, checks transition targets and probability mass (PROBABILITY_SCALE = 1_000_000), and classifies each policy as Strong, StrongCyclic, or Invalid with structured PolicyIssue variants (UnknownInitialState, DuplicatePolicyState, UnsafeReachableState, NoGoalProgress, OutcomeMismatch, InvalidProbabilityMass).",
+      "failure_class_addressed": "Unchecked or silently broken contingent policies leaving synthesis claiming reachability without independent verification.",
+      "buyer_hook": "Separates policy generation from policy grading so foreign, edited, or model-authored policies face the same deterministic check before downstream review.",
+      "evidence_path": "crates/ferroplan/src/policy_validation.rs",
+      "secondary_evidence_paths": [
+        "crates/ferroplan-wasm/src/wasi_abi.rs"
+      ],
+      "limit": "Validation returns evidence only and grants no execution or actuation authority; StrongCyclic progress still depends on standard fairness assumptions for nondeterministic outcomes."
+    },
+    {
+      "id": "SIG-03",
+      "name": "Bounded Candidate-Only Production Envelopes",
+      "category": "boundary_containment",
+      "standing": "PARTIAL_ALIVE",
+      "mechanism": "Service-grade wrappers bound input bytes, output bytes, trace steps, PPDDL states/transitions/cells, session memory, and diagnostic length, returning versioned OperationEnvelope payloads (ferroplan.operation.v1) tagged with CANDIDATE_AUTHORITY = \"candidate_only\" and typed OutcomeClass::Refused errors (e.g., FP_PARSE).",
+      "failure_class_addressed": "Unbounded untrusted PDDL inputs exhausting host resources or conflating solver output with actuation authority.",
+      "buyer_hook": "Wraps planning calls in versioned, capped envelopes that explicitly label outputs as candidate evidence rather than executable commands.",
+      "evidence_path": "crates/ferroplan/src/production.rs",
+      "secondary_evidence_paths": [
+        "crates/ferroplan/src/readiness.rs"
+      ],
+      "limit": "Parser executes in the caller's process; SECURITY.md explicitly warns the parser is not a sandbox and callers must set resource limits."
+    },
+    {
+      "id": "SIG-04",
+      "name": "WASI Linear-Memory Request Length Caps",
+      "category": "memory_safety_boundary",
+      "standing": "PARTIAL_ALIVE",
+      "mechanism": "Caps host-supplied allocation and dispatch lengths at FP_MAX_REQUEST_BYTES on both fp_alloc and fp_call, returning typed FP_LIMIT_INPUT error envelopes before dereferencing oversized pointers. Source-pin assertion runs on all targets; live call tests are gated to wasm32-wasip1.",
+      "failure_class_addressed": "Oversized or bogus linear-memory lengths causing panics, OOM allocation attempts, or invalid pointer dereferences across the WASI host boundary.",
+      "buyer_hook": "Host integrations calling planners over WASI get typed refusal codes at the ABI door instead of guest traps or opaque memory failures.",
+      "evidence_path": "crates/ferroplan-wasm/tests/l18_abi_bounds.rs",
+      "secondary_evidence_paths": [
+        "crates/ferroplan-wasm/src/wasi_abi.rs"
+      ],
+      "limit": "Live WASI invocation tests require a wasm32-wasip1 runner (such as wasmtime) and were not executed in this audit."
+    },
+    {
+      "id": "SIG-05",
+      "name": "WASI ABI Ontology Drift Court",
+      "category": "contract_drift_detection",
+      "standing": "PARTIAL_ALIVE",
+      "mechanism": "Source-text conformance test verifies bidirectional equality between dispatch match arms in wasi_abi.rs and wja:opName entries in ontology/ferroplan-wasm.ttl, and between FP_* error literals across wasi_abi.rs, dfcm_route.rs, and probe_guard.rs and wja:codeName entries. Includes uniqueness checks and negative self-tests that mutate in-memory inputs to confirm refusal.",
+      "failure_class_addressed": "Silent divergence between declared ABI schemas and live dispatch/error code paths.",
+      "buyer_hook": "Catches undocumented RPC operations and orphan error codes in CI before host integrations hit unknown wire responses.",
+      "evidence_path": "crates/ferroplan-wasm/tests/abi_ontology_drift.rs",
+      "secondary_evidence_paths": [
+        "ontology/ferroplan-wasm.ttl"
+      ],
+      "limit": "Operates on source text rather than live runtime wire traffic; browser wasm-bindgen src/lib.rs is explicitly out of scope (it emits FP_NO_PLAN outside WASI ABI)."
+    },
+    {
+      "id": "SIG-06",
+      "name": "MCP Tool-Surface Ontology Drift Court",
+      "category": "contract_drift_detection",
+      "standing": "PARTIAL_ALIVE",
+      "mechanism": "Verifies that #[tool(...)] handlers across five live router modules (main.rs, session.rs, session_control.rs, experience.rs, admission.rs), stateless request struct fields (solve, parse, validate, decompose), and generated constants in src/generated/tool_ontology.rs match ontology TTL declarations, with pure-text negative self-tests.",
+      "failure_class_addressed": "Tool schema/name drift between MCP server implementations and documented capability contracts (such as source-vs-pddl field mismatches).",
+      "buyer_hook": "Prevents silent contract breakage when exposing planner tools to LLM agents over MCP.",
+      "evidence_path": "crates/ferroplan-mcp/tests/mcp_ontology_drift.rs",
+      "secondary_evidence_paths": [
+        "crates/ferroplan-mcp/src/main.rs"
+      ],
+      "limit": "ferroplan-mcp inherits the caller's process authority over stdio (SECURITY.md); drift tests verify surface alignment, not runtime authorization."
+    },
+    {
+      "id": "SIG-07",
+      "name": "MCP BLAKE3 Evidence Admission Receipts",
+      "category": "audit_lineage",
+      "standing": "PARTIAL_ALIVE",
+      "mechanism": "Admission router exposes canonical_digest, bind_allocation_receipt, bind_plan_receipt, and verify_receipt with #[serde(deny_unknown_fields)] input structs, sealing recursively key-sorted canonical JSON into BLAKE3 envelopes chained by predecessor commitment hashes and pinned BCINR revision. Refusal behavior is tested over stdio JSON-RPC in checkpoint8_refusals.rs.",
+      "failure_class_addressed": "Unverifiable or mutated evidence chains and unknown/smuggled JSON fields in MCP receipt binding calls.",
+      "buyer_hook": "Gives agent control planes tamper-evident, replayable receipt chains connecting candidate selection, allocation, validation, and planning outcomes.",
+      "evidence_path": "crates/ferroplan-mcp/src/admission.rs",
+      "secondary_evidence_paths": [
+        "crates/ferroplan-mcp/tests/checkpoint8_refusals.rs"
+      ],
+      "limit": "Receipt binding witnesses supplied payloads only; it does not plan, validate domain correctness, or authenticate external callers."
+    },
+    {
+      "id": "SIG-08",
+      "name": "Counterfactual Probe Admission Guards & Shared Repair Router",
+      "category": "input_integrity",
+      "standing": "PARTIAL_ALIVE",
+      "mechanism": "Target-independent probe_guard.rs and dfcm_route.rs share one implementation across WASI and browser surfaces: they enforce MAX_PROBE_CANDIDATES (32), MAX_PROBE_OBSERVATIONS (1024), MAX_PROBE_FACT_BYTES (4096), MAX_PROBE_ID_BYTES (256), reject duplicate candidate IDs, and refuse contradictory fact observations after ASCII case/whitespace canonicalization before forking any session.",
+      "failure_class_addressed": "Order-dependent last-write-wins masking of contradictory sensor observations, ambiguous duplicate candidate keys, and WASI-vs-browser logic divergence.",
+      "buyer_hook": "Stops contradictory agent observations from silently overwriting each other before counterfactual evaluation.",
+      "evidence_path": "crates/ferroplan-wasm/src/probe_guard.rs",
+      "secondary_evidence_paths": [
+        "crates/ferroplan-wasm/src/dfcm_route.rs",
+        "crates/ferroplan-wasm/tests/dfcm_browser_parity.rs"
+      ],
+      "limit": "Guards only halt candidate forks; they do not establish ground-truth accuracy of non-contradictory observations supplied by the host."
+    },
+    {
+      "id": "SIG-09",
+      "name": "HDDL Pre-Grounding Static Gate & Eve Root-Task Mismatch Refusal",
+      "category": "hierarchical_validation",
+      "standing": "PARTIAL_ALIVE",
+      "mechanism": "Runs static well-formedness checks before grounding in ferroplan-hddl: duplicate definitions, acyclic type hierarchies, predicate/task/action arity checks, method variable scoping, argument subtype checks, ground :init checks, and acyclic ordering edge references. Downstream bridge in ferroplan/src/hddl.rs refuses conflicting Eve root networks (HddlError::RootTaskMismatch), whole-pipeline timeouts (HddlError::Timeout), and worker panics (HddlError::WorkerPanicked).",
+      "failure_class_addressed": "Dangling subtask order references, cyclic type/ordering graphs, conflicting root task specifications, and hung HDDL parse phases.",
+      "buyer_hook": "Surfaces structural errors in hierarchical task definitions with stage-named refusals before expensive grounding or search begins.",
+      "evidence_path": "crates/ferroplan-hddl/src/validate.rs",
+      "secondary_evidence_paths": [
+        "crates/ferroplan/src/hddl.rs",
+        "crates/ferroplan/src/eve.rs"
+      ],
+      "limit": "Explicitly documented as a bounded well-formedness gate rather than a full HDDL semantic verifier; planning_runtime.rs notes structural HTN decomposition does not verify precondition/effect goal reachability."
+    },
+    {
+      "id": "SIG-10",
+      "name": "Kernel-Measured Resident Memory Wall for Bounded Work",
+      "category": "resource_governance",
+      "standing": "PARTIAL_ALIVE",
+      "mechanism": "Reads actual resident bytes directly from the kernel (/proc/self/status on Linux, task_info on macOS) against FF_MEM_BUDGET_GB without adding a libc dependency. Arms strictly inside bounded optional work (quality chases, pricing grounded tasks, rung bets) and trips at 75% (TRIP_FRAC = 0.75) so already-found plans return cleanly instead of being killed by an external OOM watchdog.",
+      "failure_class_addressed": "Model-based memory estimates drifting below real RSS usage and triggering process kills that discard valid incumbent plans.",
+      "buyer_hook": "Protects already-computed plans from disappearing during optional optimization passes under tight container memory budgets.",
+      "evidence_path": "crates/ferroplan/src/mem.rs",
+      "secondary_evidence_paths": [],
+      "limit": "Not armed for first-attempt searches with no fallback plan; on platforms without kernel RSS hooks (including WASM), resident_bytes() returns None and no memory wall trips."
+    },
+    {
+      "id": "SIG-11",
+      "name": "Temporal Compression Explicit Declines & Post-Schedule Validation",
+      "category": "temporal_soundness",
+      "standing": "PARTIAL_ALIVE",
+      "mechanism": "tcompress::declines explicitly skips tasks with soft trajectory constraints, hold-during/hold-after, timed initial literals, unconstrained durations, required concurrency, or actor-scheduler mode (FF_TCONC=1). Every plan produced by the compression rung is validated by temporal::validate against the original durative task before it can be returned.",
+      "failure_class_addressed": "Heuristic temporal shortcuts returning schedules that violate original durative-action or constraint semantics.",
+      "buyer_hook": "Fast classical-compression scheduling is paired with mandatory validation against the unrelaxed temporal specification.",
+      "evidence_path": "crates/ferroplan/src/tcompress.rs",
+      "secondary_evidence_paths": [
+        "crates/ferroplan/src/temporal.rs"
+      ],
+      "limit": "Note stale doc-comment text at top of tcompress.rs still says trajectory constraints are declined, whereas declines() now permits hard untimed/relaxable constraints by default (Lane K, FF_TCOMPRESS_TRAJ=0 disables). Continuous (#t) effects remain unsupported."
+    },
+    {
+      "id": "SIG-12",
+      "name": "WASM No-Sleep Structural Enforcement Gate",
+      "category": "concurrency_hygiene",
+      "standing": "PARTIAL_ALIVE",
+      "mechanism": "File-walking test scans crates/ferroplan-wasm/src/**/*.rs for thread::sleep and fails with file:line unless annotated within 3 lines with a SLEEP-CLASS tag from a closed 5-class set (SCHEDULING, POLL-STEP, SIGNALABLE-PENDING-REDESIGN, TIME-ADVANCE, CONTRACT). Includes non-vacuity checks and temp-file positive/negative controls; unreadable files fail closed.",
+      "failure_class_addressed": "Unclassified sleep calls substituting wall-clock guesses for explicit readiness signaling across async/WASM boundaries.",
+      "buyer_hook": "Replaces brittle ad-hoc timing sleeps with auditable, CI-enforced coordination classes.",
+      "evidence_path": "crates/ferroplan-wasm/tests/no_sleep_gate_test.rs",
+      "secondary_evidence_paths": [
+        "crates/ferroplan-wasm/docs/no-sleep-doctrine.md"
+      ],
+      "limit": "no-sleep-doctrine.md records its own standing as UNVERIFIED when authored in a non-cargo writer lane; scope covers crates/ferroplan-wasm/src only, not the entire workspace."
+    },
+    {
+      "id": "SIG-13",
+      "name": "Bounded Backward-Reachability Safe-Set Compiler",
+      "category": "safety_analysis",
+      "standing": "PARTIAL_ALIVE",
+      "mechanism": "Implements BackwardSafeSet over predecessor closures (bitset representation) to compute states unable to reach prohibited states within max_depth. Exposes explicit depth_reached and saturated flags to distinguish exhaustive closure from depth-limited termination.",
+      "failure_class_addressed": "Conflating a depth-bounded reachability search with an exhaustive safety proof over the full state graph.",
+      "buyer_hook": "Makes bounded-vs-exhaustive safety reachability explicit in the return type instead of hiding cutoff depth behind a boolean.",
+      "evidence_path": "crates/ferroplan/src/reachability.rs",
+      "secondary_evidence_paths": [],
+      "limit": "Applies only to explicitly materialized state transition graphs within caller-specified max_depth."
+    },
+    {
+      "id": "SIG-14",
+      "name": "In-Tree SAT Solver Differential Verification",
+      "category": "solver_verification",
+      "standing": "PARTIAL_ALIVE",
+      "mechanism": "ferroplan-sat (CDCL solver absorbed from varisat 0.2.2) referees changes with tests/satdiff.rs, reproducing DIMACS verdicts and checking every SAT model directly against its CNF clauses rather than trusting solver self-reports.",
+      "failure_class_addressed": "Silent solver regressions emitting invalid satisfying assignments.",
+      "buyer_hook": "Every satisfying assignment in the differential test suite is independently checked by direct clause evaluation.",
+      "evidence_path": "crates/ferroplan-sat/src/lib.rs",
+      "secondary_evidence_paths": [
+        "crates/ferroplan-sat/tests/satdiff.rs"
+      ],
+      "limit": "Stock CDCL branching heuristics only (no planning-specific layer branching yet); does not emit DRAT/LRAT UNSAT proof certificates in this module."
+    },
+    {
+      "id": "SIG-15",
+      "name": "Runtime Authority Lattice & Exact-Subject Receipt Primitives",
+      "category": "control_plane_primitives",
+      "standing": "PARTIAL_ALIVE",
+      "mechanism": "ferroplan-runtime defines an ordered Authority enum (Observe < Select < Construct < Do) with permits(granted, needed), ExactSubject requiring non-empty repo and >=7-char sha, and Receipt requiring non-empty subject_sha, provider, and edge.",
+      "failure_class_addressed": "Informal conflation of observation/planning outputs with execution authority or untagged receipts lacking commit identity.",
+      "buyer_hook": "Encodes the separation between observing, selecting, constructing, and acting as explicit types inside the Rust runtime crate.",
+      "evidence_path": "crates/ferroplan-runtime/src/authority.rs",
+      "secondary_evidence_paths": [
+        "crates/ferroplan-runtime/src/exact_subject.rs",
+        "crates/ferroplan-runtime/src/receipt.rs"
+      ],
+      "limit": "Primitives are intentionally minimal value-level checks (e.g., 10-13 line structs/enums); they are not cryptographic attestation, OS sandboxing, or distributed consensus."
+    }
+  ],
+  "known_limits": [
+    "No build, test, clippy, or wasm32-wasip1 execution was run during this asset-generation pass; standing is capped at PARTIAL_ALIVE rather than ALIVE.",
+    "Parser is not a sandbox: untrusted PDDL/HDDL runs inside the host process (SECURITY.md); callers must enforce FF_TIME_LIMIT, FF_MEM_BUDGET_GB, or Options::wall_ms.",
+    "ferroplan-mcp inherits the caller's OS process authority over stdio (SECURITY.md).",
+    "IPC-5 PDDL3 constraints remain the weakest standing benchmark track (28/120 = 23% in STANDINGS.md); hold-during and hold-after are rejected by name rather than enforced.",
+    "Continuous (#t) temporal effects and dynamic (:derived) predicates over changing facts are not yet supported (README.md).",
+    "HTN decomposition in planning_runtime::hierarchical_plan is documented as structural only (does not check precondition/effect goal reachability).",
+    "Memory wall (crates/ferroplan/src/mem.rs) does not arm on first-attempt searches and returns None on platforms without kernel RSS hooks (including WASM).",
+    "README.md contains stale metadata in two places (notes workspace version 0.29.0 and commit 9cea4c1 while Cargo.toml is 0.31.0 and HEAD is b6b90db) and documents that GitHub Pages demo/gui URLs returned 404 on 2026-12-08.",
+    "crates/ferroplan/src/tcompress.rs top-of-file doc comment is partially stale relative to declines() after Lane K enabled hard trajectory constraints by default.",
+    "crates/ferroplan-wasm/docs/no-sleep-doctrine.md records its own standing as UNVERIFIED when authored; live WASI ABI bounds tests require a wasm32-wasip1 runner.",
+    "ferroplan-runtime authority, exact_subject, and receipt modules are minimal type-level checks, not cryptographic identity or runtime isolation.",
+    "Several 0.31/0.32 experimental lanes (e.g., FF_LAMA_TYPE, FF_LAMATYPE_RUNG, FF_OPT_PDB=ipdb, FF_RB=1, FF_PREF_RWA=1, FF_LADDER_TABLE) remain opt-in after mixed or negative benchmark reads."
+  ],
+  "outbound_brief": {
+    "target_personas": [
+      "Staff/Principal AI Platform Engineers building LLM-to-tool or multi-agent planning systems",
+      "Verification & Runtime Safety Leads managing MCP/WASM tool boundaries and contract drift",
+      "Applied Planning / Operations Research Engineers replacing fragile prompt loops with deterministic PDDL/HDDL/temporal engines",
+      "Robotics / Simulation Platform Engineers needing budget-bounded replanning (Session) with explicit refusal codes"
+    ],
+    "core_angle": "Treat LLMs as authors and supervisors of inspectable PDDL/HDDL models, and enforce deterministic parsing, bounded envelopes, independent validation, drift courts, and BLAKE3 receipt chaining at the engine boundary — while being upfront about what is still search-limited, opt-in, or out of scope.",
+    "proof_points": [
+      "Workspace v0.31.0 (496 Rust files across 8 workspace crates plus standalone Python binding and crucible harness) under MIT OR Apache-2.0.",
+      "STANDINGS.md reports 67% coverage (5,698/8,444) across 32 IPC boards on m5-air, including 685 certified optima, while openly publishing weak boards (constraints 28/120, 2023 numeric-opt 82/400).",
+      "Independent verifiers exist separately from synthesis on PDDL3 constraints (verify.rs), FOND policies (policy_validation.rs), temporal compression (tcompress.rs -> temporal::validate), and SAT models (satdiff.rs).",
+      "Explicit typed refusal and drift-court discipline covers WASI input caps (l18_abi_bounds.rs), WASI/MCP ontology drift (abi_ontology_drift.rs, mcp_ontology_drift.rs), counterfactual probe contradictions (probe_guard.rs), and MCP receipt binding (admission.rs)."
+    ],
+    "disclaimers": [
+      "Ferroplan returns candidate plans, policies, and evidence receipts; it does not grant actuation authority or replace host sandboxing, OS access controls, or human review.",
+      "Exact-head CI verification for b6b90db2f8747fb65f291e3b39525ed25d488aed was not re-run when generating this brief; standing is PARTIAL_ALIVE.",
+      "Benchmarks compare against located competition entrants under ~1/30th official budget (~60s vs ~1800s) and are not direct apples-to-apples leaderboard claims."
+    ],
+    "suggested_cta": "Run an evaluation on one real domain/problem pair using the ff CLI or ferroplan-mcp with explicit wall/memory budgets, inspect the typed refusal and OperationEnvelope output, and check STANDINGS.md + known_limits against your constraint requirements."
+  }
+}
